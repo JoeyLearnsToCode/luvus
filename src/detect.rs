@@ -1907,6 +1907,9 @@ mod tests {
         let manifests = Manifests::builtin();
         for name in [
             "claude",
+            "codebuddy",
+            "cbc",
+            "codebuddy-code",
             "cursor-agent",
             "kilocode",
             "pi-coding-agent",
@@ -2919,6 +2922,61 @@ Would you like to proceed?
         assert_eq!(
             incidental.agent, "zsh",
             "the ordinary word kilo is never trusted from terminal prose"
+        );
+    }
+
+    #[test]
+    fn codebuddy_identity_matches_binaries_aliases_and_scoped_package() {
+        let m = Manifests::builtin();
+        for command in [
+            "codebuddy",
+            "cbc --model hy4",
+            "codebuddy-code -p",
+            "/usr/local/bin/codebuddy --resume abc",
+            r#"C:\Users\me\AppData\Roaming\npm\codebuddy.exe --model hy4"#,
+            r#"node C:\Users\me\AppData\Roaming\npm\node_modules\@tencent-ai\codebuddy-code\bin\codebuddy.js"#,
+            "node /opt/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy.js --yes",
+        ] {
+            assert_eq!(
+                m.agent_in_processes(&[command.into()]),
+                Some("codebuddy".into()),
+                "failed to recognize {command}"
+            );
+        }
+        assert_eq!(
+            m.agent_in_processes(&[
+                "node /opt/node_modules/@other/codebuddy-cli/dist/cli.js".into()
+            ]),
+            None,
+            "a different package must not inherit CodeBuddy Code's identity"
+        );
+        assert_eq!(
+            m.agent_in_processes(&["cbc-helper --sync".into()]),
+            None,
+            "a near-miss binary is not CodeBuddy Code"
+        );
+        assert_eq!(
+            classify(
+                Some("zsh"),
+                "CodeBuddy Code can edit this file",
+                true,
+                false,
+                "zsh",
+                "",
+                &["zsh".into()],
+                &m
+            )
+            .agent,
+            "zsh",
+            "a shell printing CodeBuddy prose is still a shell"
+        );
+        assert_eq!(
+            m.launch_args_for(&["codebuddy -p --permission-mode auto".into()], "codebuddy"),
+            Some(vec![
+                "-p".into(),
+                "--permission-mode".into(),
+                "auto".into()
+            ])
         );
     }
 

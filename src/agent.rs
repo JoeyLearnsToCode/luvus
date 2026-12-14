@@ -20,6 +20,7 @@ pub(crate) mod amp;
 pub(crate) mod antigravity;
 pub(crate) mod arc_studio;
 pub(crate) mod claude;
+pub(crate) mod codebuddy;
 pub(crate) mod codex;
 pub(crate) mod copilot;
 pub(crate) mod cursor;
@@ -324,9 +325,13 @@ fn home() -> PathBuf {
 
 #[cfg(test)]
 pub(crate) use claude::sessions::project_dir as claude_project_dir;
+#[cfg(test)]
+pub(crate) use codebuddy::sessions::project_dir as codebuddy_project_dir;
 
 #[cfg(test)]
 use claude::{claude_latest, claude_recent};
+#[cfg(test)]
+use codebuddy::{codebuddy_latest, codebuddy_recent};
 #[cfg(test)]
 use codex::{codex_latest, codex_list, codex_recent};
 #[cfg(test)]
@@ -1167,6 +1172,60 @@ mod tests {
         assert_eq!(got[0].agent, "claude");
         assert_eq!(got[0].session_id, "sess-1");
         assert_eq!(got[0].cwd, PathBuf::from("/Users/x/app"));
+    }
+
+    #[test]
+    fn codebuddy_project_dir_uses_the_workspace_path_compression() {
+        let base = Path::new("codebuddy-store");
+        let enc = |cwd: &str| {
+            codebuddy_project_dir(base, Path::new(cwd))
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(enc(r"C:\Users\me\project"), "C-Users-me-project");
+        assert_eq!(enc(r"d:\open-source\luvus"), "d-open-source-luvus");
+        assert_eq!(enc("/home/me/app.ai"), "home-me-app.ai");
+        assert_eq!(enc(r"///a///b\c::"), "a-b-c");
+        assert_eq!(
+            codebuddy_project_dir(base, Path::new(r"d:\open-source\luvus")),
+            base.join("projects").join("d-open-source-luvus")
+        );
+        // Long names truncate at 180 UTF-8 bytes and gain a djb2 hash suffix.
+        let long = "a".repeat(300);
+        let hashed = enc(&long);
+        assert!(hashed.len() < 255);
+        assert_eq!(&hashed[..180], "a".repeat(180));
+        assert!(hashed.as_bytes()[180] == b'-');
+    }
+
+    #[test]
+    fn codebuddy_picks_newest_session_and_decodes_escaped_cwd() {
+        let base = tmp("codebuddy");
+        let cwd = Path::new(r"d:\open-source\luvus");
+        let dir = base.join("projects").join("d-open-source-luvus");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("old.jsonl"), "{}\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(
+            dir.join("new.jsonl"),
+            "{\"type\":\"session-meta\"}\n{\"cwd\":\"d:\\\\open-source\\\\luvus\"}\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            codebuddy_latest(&base, cwd).as_deref(),
+            Some("new"),
+            "newest .jsonl stem is the session id"
+        );
+        assert_eq!(codebuddy_latest(&base, &base), None);
+
+        let got = codebuddy_recent(&base, 5);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].agent, "codebuddy");
+        assert_eq!(got[0].session_id, "new");
+        assert_eq!(got[0].cwd, PathBuf::from(r"d:\open-source\luvus"));
     }
 
     #[test]

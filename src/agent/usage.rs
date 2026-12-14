@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use super::shared::{chat_store, pi_store};
-use super::{claude, codex, copilot, fx, gemini, grok, kimi, omp, pi, qwen, registry};
+use super::{claude, codebuddy, codex, copilot, fx, gemini, grok, kimi, omp, pi, qwen, registry};
 use crate::mission::{context_frac, estimate_cost, AgentUsage};
 
 /// A single persisted JSONL event can contain an arbitrarily large tool result
@@ -159,6 +159,11 @@ fn modified(path: &Path) -> Option<SystemTime> {
 pub fn session_usage(agent: &str, cwd: &Path, session_id: &str) -> Option<AgentUsage> {
     match canonical(agent) {
         "claude" => claude_usage(&claude_path(&claude::sessions::base(), cwd, session_id)),
+        "codebuddy" => codebuddy_usage(&codebuddy_path(
+            &codebuddy::sessions::base(),
+            cwd,
+            session_id,
+        )),
         "codex" => codex_usage(&codex::sessions::session_path(
             &codex::sessions::base(),
             session_id,
@@ -197,6 +202,7 @@ pub fn session_usage(agent: &str, cwd: &Path, session_id: &str) -> Option<AgentU
 pub fn session_mtime(agent: &str, cwd: &Path, session_id: &str) -> Option<SystemTime> {
     let path = match canonical(agent) {
         "claude" => claude_path(&claude::sessions::base(), cwd, session_id),
+        "codebuddy" => codebuddy_path(&codebuddy::sessions::base(), cwd, session_id),
         "codex" => codex::sessions::session_path(&codex::sessions::base(), session_id)?,
         "copilot" => copilot_path(&copilot::sessions::base(), session_id),
         "kimi" => kimi::sessions::session_dir(&kimi::sessions::base(), session_id)?
@@ -222,12 +228,17 @@ fn canonical(agent: &str) -> &str {
 pub fn supports_session_usage(agent: &str) -> bool {
     matches!(
         canonical(agent),
-        "claude" | "codex" | "copilot" | "kimi" | "grok" | "pi" | "omp" | "gemini" | "qwen" | "fx"
+        "claude" | "codex" | "copilot" | "kimi" | "grok" | "pi" | "omp" | "gemini" | "qwen"
+            | "fx" | "codebuddy"
     )
 }
 
 fn claude_path(base: &Path, cwd: &Path, session_id: &str) -> PathBuf {
     claude::sessions::project_dir(base, cwd).join(format!("{session_id}.jsonl"))
+}
+
+fn codebuddy_path(base: &Path, cwd: &Path, session_id: &str) -> PathBuf {
+    codebuddy::sessions::project_dir(base, cwd).join(format!("{session_id}.jsonl"))
 }
 
 fn copilot_path(base: &Path, session_id: &str) -> PathBuf {
@@ -273,6 +284,53 @@ fn claude_usage(path: &Path) -> Option<AgentUsage> {
         {
             usage.model = model.to_string();
         }
+    })?;
+    if context_tokens > 0 {
+        usage.context = Some(context_frac(&usage.model, context_tokens));
+    }
+    finish(usage)
+}
+
+/// CodeBuddy Code persists one usage record per model response under
+/// `providerData`. `messageId` is the API-response identity, so a replayed
+/// record is counted once. `prompt_tokens` already includes cached input.
+fn codebuddy_usage(path: &Path) -> Option<AgentUsage> {
+    let mut usage = AgentUsage::default();
+    let mut context_tokens = 0;
+    let mut seen = HashSet::new();
+    for_each_json_line(path, |v| {
+        let Some(provider) = v.get("providerData") else {
+            return;
+        };
+        if let Some(model) = provider
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+        {
+            usage.model = model.to_string();
+        }
+        let Some(raw) = provider.get("rawUsage") else {
+            return;
+        };
+        if let Some(id) = provider.get("messageId").and_then(Value::as_str) {
+            if !seen.insert(id.to_string()) {
+                return;
+            }
+        }
+        let cache_read = n(raw, "prompt_cache_hit_tokens")
+            .max(n(raw, "cache_read_input_tokens"))
+            .max(
+                raw.get("prompt_tokens_details")
+                    .map(|details| n(details, "cached_tokens"))
+                    .unwrap_or(0),
+            );
+        let cache_write = n(raw, "cache_creation_input_tokens");
+        let prompt = n(raw, "prompt_tokens");
+        let completion = n(raw, "completion_tokens");
+        add(&mut usage.tokens_in, non_cache_input(prompt, cache_read, cache_write));
+        add(&mut usage.tokens_out, completion);
+        add(&mut usage.cache, cache_read.saturating_add(cache_write));
+        context_tokens = prompt;
     })?;
     if context_tokens > 0 {
         usage.context = Some(context_frac(&usage.model, context_tokens));
@@ -879,6 +937,31 @@ mod tests {
         let mut found = false;
         for_each_json_line(&path, |v| found |= v.get("ok") == Some(&Value::Bool(true))).unwrap();
         assert!(found);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codebuddy_usage_sums_structured_per_response_counters() {
+        let dir = tmp("codebuddy");
+        let path = dir.join("session.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                r#"{"providerData":{"model":"hy4std","messageId":"m1","rawUsage":{"prompt_tokens":100,"completion_tokens":20,"prompt_cache_hit_tokens":80,"cache_creation_input_tokens":5}}}"#,
+                "\n",
+                r#"{"providerData":{"model":"hy4std","messageId":"m1","rawUsage":{"prompt_tokens":100,"completion_tokens":20,"prompt_cache_hit_tokens":80,"cache_creation_input_tokens":5}}}"#,
+                "\n",
+                r#"{"providerData":{"model":"hy4std","messageId":"m2","rawUsage":{"prompt_tokens":50,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":40}}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let usage = codebuddy_usage(&path).unwrap();
+        assert_eq!(usage.model, "hy4std");
+        assert_eq!(usage.tokens_in, 25);
+        assert_eq!(usage.tokens_out, 30);
+        assert_eq!(usage.cache, 125);
+        assert!(usage.context.is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 

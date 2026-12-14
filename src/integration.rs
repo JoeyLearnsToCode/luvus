@@ -548,6 +548,9 @@ mod tests {
         assert!(operation("claude")
             .and_then(|operations| operations.hook)
             .is_some());
+        assert!(operation("codebuddy")
+            .and_then(|operations| operations.hook)
+            .is_some());
     }
 
     #[test]
@@ -705,6 +708,77 @@ mod tests {
         );
 
         std::env::remove_var("CLAUDE_CONFIG_DIR");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// CodeBuddy Code shares the Claude-format hook contract but owns its own
+    /// config directory, so installing it must not touch another agent's hooks.
+    #[test]
+    fn codebuddy_install_is_surgical_and_idempotent() {
+        let _env = crate::persist::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("luvus-codebuddy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("CODEBUDDY_CONFIG_DIR", &tmp);
+        fs::write(
+            tmp.join("settings.json"),
+            r#"{"env":{"TOKEN":"keep"},"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"user hook"}]}]}}"#,
+        )
+        .unwrap();
+
+        install("codebuddy").unwrap();
+        install("codebuddy").unwrap();
+
+        let script = tmp.join(CLAUDE_SCRIPT);
+        assert!(script.exists());
+        let body = fs::read_to_string(&script).unwrap();
+        if cfg!(windows) {
+            assert!(body.contains("integration hook codebuddy"));
+        } else {
+            assert!(body.contains("--agent codebuddy"));
+        }
+        let settings: Value =
+            serde_json::from_str(&fs::read_to_string(tmp.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(settings["env"]["TOKEN"], "keep");
+        assert_eq!(
+            settings["hooks"]["PreToolUse"],
+            serde_json::from_str::<Value>(
+                r#"[{"hooks":[{"type":"command","command":"user hook"}]}]"#
+            )
+            .unwrap()
+        );
+        for event in ["SessionStart", "Notification", "Stop", "UserPromptSubmit"] {
+            assert_eq!(
+                settings["hooks"][event]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|group| group_mentions_luvus(group))
+                    .count(),
+                1,
+                "one Luvus {event} hook"
+            );
+        }
+        assert!(is_installed("codebuddy"));
+
+        uninstall("codebuddy").unwrap();
+        assert!(!is_installed("codebuddy"));
+        let cleaned: Value =
+            serde_json::from_str(&fs::read_to_string(tmp.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(cleaned["hooks"]["PreToolUse"], settings["hooks"]["PreToolUse"]);
+        for event in ["SessionStart", "Notification", "Stop", "UserPromptSubmit"] {
+            assert_eq!(
+                cleaned["hooks"][event]
+                    .as_array()
+                    .map(|groups| groups.iter().filter(|g| group_mentions_luvus(g)).count())
+                    .unwrap_or(0),
+                0
+            );
+        }
+
+        std::env::remove_var("CODEBUDDY_CONFIG_DIR");
         let _ = fs::remove_dir_all(&tmp);
     }
 

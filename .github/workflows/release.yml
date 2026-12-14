@@ -101,7 +101,7 @@ jobs:
         with:
           release: '14.4'
           arch: x86_64
-          mem: 6144
+          mem: 8192
           envs: 'GITHUB_REF_NAME CARGO_NET_RETRY CARGO_HTTP_MULTIPLEXING'
           copyback: true
           prepare: |
@@ -113,6 +113,10 @@ jobs:
             archive="luvus-${GITHUB_REF_NAME}-${target}.tar.gz"
             checksum="luvus-${GITHUB_REF_NAME}-${target}.sha256"
             export CARGO_TARGET_DIR=/tmp/luvus-release-target
+            # Linking the single large test binary with full debug info can trip
+            # the VM's OOM killer; keep codegen lean and cap parallel rustc jobs.
+            export CARGO_PROFILE_TEST_DEBUG=0
+            export CARGO_BUILD_JOBS=2
             cargo test --locked --no-run
             cargo test --locked ipc::protocol::
             cargo test --locked machine::catalog::

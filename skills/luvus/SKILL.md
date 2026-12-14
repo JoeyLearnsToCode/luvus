@@ -557,6 +557,11 @@ surface:
   contract.
   `opencode2` is a compatibility alias for the canonical `opencode` agent.
   Never infer V2 session IDs from its live database.
+- For CodeBuddy Code, `luvus integration install codebuddy` registers a
+  session-start hook that reports the exact native session ID for restart
+  resume and precise lifecycle events. Luvus also discovers CodeBuddy Code
+  sessions from `~/.codebuddy/projects/` for resume; the integration is
+  optional and never required for detection.
 - For Devin, `luvus integration install devin` adds one session-start hook
   that reports only the exact session ID for restart resume. Detection remains
   native. Do not infer session IDs from its private database;

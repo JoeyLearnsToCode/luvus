@@ -378,7 +378,7 @@ mod tests {
             })
             .map(|descriptor| descriptor.id)
             .collect();
-        assert_eq!(forkable, ["claude", "codex", "kilo", "grok", "omp", "pi"]);
+        assert_eq!(forkable, ["claude", "codex", "kilo", "grok", "omp", "pi", "codebuddy"]);
 
         assert_eq!(
             integrations()

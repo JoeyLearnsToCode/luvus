@@ -957,6 +957,8 @@ mod tests {
         assert!(fork_command("pi", "0198abcd-uuid")
             .unwrap()
             .contains("pi --fork"));
+        let codebuddy = fork_command("codebuddy", "cb1").unwrap();
+        assert!(codebuddy.contains("codebuddy --resume") && codebuddy.contains("--fork-session"));
         let grok = fork_command("grok", "g1").unwrap();
         assert!(grok.contains("grok --resume") && grok.contains("--fork-session"));
         assert_eq!(
@@ -969,6 +971,7 @@ mod tests {
                 && can_fork("kilo")
                 && can_fork("pi")
                 && can_fork("grok")
+                && can_fork("codebuddy")
         );
         assert!(
             !can_fork("muse"),

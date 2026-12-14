@@ -44,7 +44,7 @@ pub(super) const DESCRIPTOR: AgentDescriptor = AgentDescriptor {
             titled: None,
         }),
         resume: |session| format!("codebuddy --resume {session}\r"),
-        fork: None,
+        fork: Some(|session| format!("codebuddy --resume {session} --fork-session\r")),
     }),
     integration: Some(integration::OPERATIONS),
 };

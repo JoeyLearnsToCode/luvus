@@ -6,7 +6,7 @@ description: What luvus supports per agent, covering live status, session resume
 | Agent | Live status | Session resume | Fork to new pane | Hook (precise events) |
 |---|:---:|:---:|:---:|:---:|
 | Claude Code | ✓ | ✓ | ✓ | ✓ |
-| CodeBuddy Code | ✓ | ✓ | no | ✓ |
+| CodeBuddy Code | ✓ | ✓ | ✓ | ✓ |
 | GitHub Copilot CLI | ✓ | ✓ | no | ✓ |
 | Codex | ✓ | ✓ | ✓ | ✓ |
 | Arc Studio CLI | ✓ | no | no | no |
@@ -53,7 +53,8 @@ testnet.
 - **Fork Right** and **Fork Down** branch the running session into a new pane
   beside or below it, preserving the original's full context under a new session id while the
   original keeps running. It needs an agent with a native fork command, so today
-  that is **Claude** (`claude --resume <id> --fork-session`), **Grok**
+  that is **Claude** (`claude --resume <id> --fork-session`), **CodeBuddy Code**
+  (`codebuddy --resume <id> --fork-session`), **Grok**
   (`grok --resume <id> --fork-session`), **Codex** (`codex fork <id>`),
   **Kilo Code** (`kilo --session <id> --fork`), **Pi** (`pi --fork <id>`),
   and **Oh My Pi (omp)** (`omp --fork <id>`).

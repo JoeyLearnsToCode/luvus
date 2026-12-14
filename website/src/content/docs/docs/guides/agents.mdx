@@ -90,6 +90,7 @@ Click a session row to select it and update the Selected Agent panel. Use
 | Native usage reader | Data source |
 |---|---|
 | Claude Code | project transcript |
+| CodeBuddy Code | `providerData.rawUsage` per-response counters |
 | Codex | rollout token counters |
 | GitHub Copilot CLI | session shutdown metrics |
 | opencode | V1 selected-session integration events; V2 usage is unavailable |
@@ -169,6 +170,7 @@ not sufficient, and Luvus runs the agent's own resume command:
 | Cursor | resume command (when the session id is known) |
 | Kilo Code | `kilo --session <id>` (when the exact session id is known) |
 | Devin | its exact session report from the optional integration, resumed with `devin --resume <id>` |
+| CodeBuddy Code | its project transcript store (`~/.codebuddy/projects/`) |
 
 OpenCode V2 now runs under the canonical `opencode` executable; the former
 `opencode2` preview name is accepted as an alias. The optional integration
@@ -215,6 +217,7 @@ support it natively:
 | Agent | Forks via |
 |---|---|
 | Claude Code | `claude --resume <id> --fork-session` |
+| CodeBuddy Code | `codebuddy --resume <id> --fork-session` |
 | Grok Build | `grok --resume <id> --fork-session` |
 | Codex | `codex fork <id>` |
 | Kilo Code | `kilo --session <id> --fork` |

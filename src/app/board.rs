@@ -4738,6 +4738,7 @@ mod tests {
             ("antigravity", "agy -p"),
             ("arc-studio", "arc-studio"),
             ("claude", "claude"),
+            ("codebuddy", "codebuddy -p --permission-mode auto"),
             ("codex", "codex"),
             ("copilot", "copilot --interactive"),
             ("cursor", "cursor-agent"),

@@ -165,6 +165,7 @@ Keyboard → Keyboard Shortcuts → Input Sources** so `Ctrl+Space` reaches Luvu
 | Agent | Live status | Session resume | Precise events (hook) |
 |---|:---:|:---:|:---:|
 | Claude Code | ✓ | ✓ | ✓ |
+| CodeBuddy Code | ✓ | ✓ | ✓ |
 | GitHub Copilot CLI | ✓ | ✓ | ✓ |
 | Codex | ✓ | ✓ | ✓ |
 | opencode | ✓ | ✓ | ✓ |

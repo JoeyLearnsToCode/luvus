@@ -24,6 +24,7 @@ pub(crate) static BUILTINS: &[&AgentDescriptor] = &[
     &super::pi::DESCRIPTOR,
     &super::fx::DESCRIPTOR,
     &super::devin::DESCRIPTOR,
+    &super::codebuddy::DESCRIPTOR,
 ];
 
 // Preserve the current Settings and CLI presentation order independently of
@@ -40,6 +41,7 @@ static INTEGRATIONS: &[&AgentDescriptor] = &[
     &super::hermes::DESCRIPTOR,
     &super::omp::DESCRIPTOR,
     &super::devin::DESCRIPTOR,
+    &super::codebuddy::DESCRIPTOR,
 ];
 
 const _: () = assert!(
@@ -166,6 +168,11 @@ mod tests {
         assert!(!devin.supports(AutomationAccess::Workspace));
         assert!(devin.supports(AutomationAccess::FullAccess));
 
+        let codebuddy = find("cbc").unwrap().automation.unwrap();
+        assert!(codebuddy.supports(AutomationAccess::ReadOnly));
+        assert!(codebuddy.supports(AutomationAccess::Workspace));
+        assert!(codebuddy.supports(AutomationAccess::FullAccess));
+
         let pi = find("pi").unwrap().automation.unwrap();
         assert!(pi.supports(AutomationAccess::ReadOnly));
         assert!(!pi.supports(AutomationAccess::Workspace));
@@ -222,6 +229,11 @@ mod tests {
 
     #[test]
     fn aliases_resolve_to_the_canonical_descriptor() {
+        assert_eq!(find("cbc").map(|agent| agent.id), Some("codebuddy"));
+        assert_eq!(
+            find("CODEBUDDY-CODE").map(|agent| agent.id),
+            Some("codebuddy")
+        );
         assert_eq!(find("cursor-agent").map(|agent| agent.id), Some("cursor"));
         assert_eq!(find("CURSOR").map(|agent| agent.id), Some("cursor"));
         assert_eq!(find("agy").map(|agent| agent.id), Some("antigravity"));
@@ -278,6 +290,11 @@ mod tests {
             ("pi", &["pi-coding-agent"][..], &["pi"][..]),
             ("fx", &[][..], &["fx"][..]),
             ("devin", &[][..], &["devin"][..]),
+            (
+                "codebuddy",
+                &["codebuddy", "codebuddy-code", "cbc"][..],
+                &[][..],
+            ),
         ];
         assert_eq!(actual, expected);
         assert!(BUILTINS.iter().all(|descriptor| {
@@ -315,6 +332,7 @@ mod tests {
                 "pi",
                 "fx",
                 "devin",
+                "codebuddy",
             ]
         );
 
@@ -345,6 +363,7 @@ mod tests {
                 "omp",
                 "pi",
                 "fx",
+                "codebuddy",
             ]
         );
 
@@ -359,7 +378,7 @@ mod tests {
             })
             .map(|descriptor| descriptor.id)
             .collect();
-        assert_eq!(forkable, ["claude", "codex", "kilo", "grok", "omp", "pi"]);
+        assert_eq!(forkable, ["claude", "codex", "kilo", "grok", "omp", "pi", "codebuddy"]);
 
         assert_eq!(
             integrations()
@@ -378,6 +397,7 @@ mod tests {
                 "hermes",
                 "omp",
                 "devin",
+                "codebuddy",
             ]
         );
     }

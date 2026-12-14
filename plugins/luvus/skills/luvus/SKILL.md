@@ -403,7 +403,7 @@ luvus agent fork <target> [--right|--down] [--name <alias>] [--no-focus]
 
 The fork opens to the right of the source by default; `--down` stacks it below.
 
-Native forks currently support Claude, Grok, Codex, Kilo Code, Pi, and OMP. Report
+Native forks currently support Claude, CodeBuddy Code, Grok, Codex, Kilo Code, Pi, and OMP. Report
 `unsupported_agent`, `session_unknown`, or `spawn_failed` exactly when returned.
 Do not approximate a failed fork with `pane split`, `agent start`, or `resume`,
 because those paths do not guarantee an independent copy of the conversation.
@@ -557,6 +557,12 @@ surface:
   contract.
   `opencode2` is a compatibility alias for the canonical `opencode` agent.
   Never infer V2 session IDs from its live database.
+- For CodeBuddy Code, `luvus integration install codebuddy` registers a
+  session-start hook that reports the exact native session ID for restart
+  resume and precise lifecycle events. Luvus also discovers CodeBuddy Code
+  sessions from `~/.codebuddy/projects/` for resume and forks them with
+  `codebuddy --resume <id> --fork-session`; the integration is optional and
+  never required for detection.
 - For Devin, `luvus integration install devin` adds one session-start hook
   that reports only the exact session ID for restart resume. Detection remains
   native. Do not infer session IDs from its private database;

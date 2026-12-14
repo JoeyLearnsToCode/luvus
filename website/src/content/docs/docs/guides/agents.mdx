@@ -90,6 +90,7 @@ Click a session row to select it and update the Selected Agent panel. Use
 | Native usage reader | Data source |
 |---|---|
 | Claude Code | project transcript |
+| CodeBuddy Code | `providerData.rawUsage` per-response counters |
 | Codex | rollout token counters |
 | GitHub Copilot CLI | session shutdown metrics |
 | opencode | V1 selected-session integration events; V2 usage is unavailable |
@@ -169,6 +170,7 @@ not sufficient, and Luvus runs the agent's own resume command:
 | Cursor | resume command (when the session id is known) |
 | Kilo Code | `kilo --session <id>` (when the exact session id is known) |
 | Devin | its exact session report from the optional integration, resumed with `devin --resume <id>` |
+| CodeBuddy Code | its project transcript store (`~/.codebuddy/projects/`) |
 
 OpenCode V2 now runs under the canonical `opencode` executable; the former
 `opencode2` preview name is accepted as an alias. The optional integration
@@ -215,6 +217,7 @@ support it natively:
 | Agent | Forks via |
 |---|---|
 | Claude Code | `claude --resume <id> --fork-session` |
+| CodeBuddy Code | `codebuddy --resume <id> --fork-session` |
 | Grok Build | `grok --resume <id> --fork-session` |
 | Codex | `codex fork <id>` |
 | Kilo Code | `kilo --session <id> --fork` |
@@ -285,15 +288,17 @@ Screen-based detection needs no setup and works for everything. The optional
 where its hook contract supports them safely, lifecycle events into luvus:
 
 ```sh
-luvus integration install claude    # or: copilot · codex · antigravity · letta · opencode · kimi · grok · hermes · omp · devin
+luvus integration install claude    # or: codebuddy · copilot · codex · antigravity · letta · opencode · kimi · grok · hermes · omp · devin
 ```
 
 or toggle it in **Settings → Integrations**. What it does per agent:
 
-- **claude / copilot / codex**: registers a small session-start hook script in
-  the agent's own settings file. On Windows, Claude Code and Codex run a
-  PowerShell script through an encoded command, so a home path with spaces
-  works under Git Bash and `cmd.exe` and no `python3` is needed. Re-enable an
+- **claude / codebuddy / copilot / codex**: registers a small session-start
+  hook script in the agent's own settings file. On Windows, Claude Code,
+  CodeBuddy Code, and Codex run a PowerShell script through an encoded command,
+  so a home path with spaces works under Git Bash and `cmd.exe` and no
+  `python3` is needed. CodeBuddy Code keeps its settings in
+  `~/.codebuddy/settings.json` (or `CODEBUDDY_CONFIG_DIR`). Re-enable an
   integration installed by an earlier release to replace its old hook entries.
 - **antigravity**: adds one Luvus-owned `PreInvocation` entry to
   `~/.gemini/config/hooks.json`. It reports only the exact conversation id for

@@ -24,15 +24,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS: both arches. GitHub retired the Intel (macos-13) runners, but
-          # an Apple-silicon runner cross-compiles x86_64 fine — Xcode ships both
-          # SDKs, so it is just `rustup target add` + `--target`. No Intel runner
-          # needed, and Intel macs get a real binary instead of a source build.
-          # macos-14 no longer receives a runner, so use the Apple-silicon pool.
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
@@ -45,10 +36,6 @@ jobs:
       # packages `luvus-<tag>-<target>.{tar.gz,zip}` plus its checksum.
       - id: package
         uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1
-        env:
-          # Keep official macOS archives tied to the SDK library even when a
-          # runner also has a Homebrew SQLite pkg-config entry.
-          SQLITE3_LIB_DIR: ${{ contains(matrix.target, 'apple-darwin') && '/usr/lib' || '' }}
         with:
           bin: luvus
           target: ${{ matrix.target }}
@@ -234,8 +221,6 @@ jobs:
         run: |
           set -euo pipefail
           targets=(
-            aarch64-apple-darwin
-            x86_64-apple-darwin
             x86_64-unknown-linux-musl
             aarch64-unknown-linux-musl
             x86_64-pc-windows-msvc
@@ -257,8 +242,8 @@ jobs:
           test -f "dist/luvus-${version}-aarch64-unknown-linux-musl.rpm"
 
           file_count="$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')"
-          if [[ "$file_count" != 16 ]]; then
-            echo "expected 16 release files, found $file_count" >&2
+          if [[ "$file_count" != 12 ]]; then
+            echo "expected 12 release files, found $file_count" >&2
             find dist -maxdepth 1 -type f -print >&2
             exit 1
           fi

@@ -45,6 +45,9 @@ struct EventBusState {
 struct EventSubscriber {
     id: u64,
     filter: EventFilter,
+    /// Set for a live observe/control stream: only events for this terminal
+    /// belong in its deliberately small queue.
+    terminal_id: Option<String>,
     sender: SyncSender<Arc<str>>,
     active: Arc<AtomicBool>,
     overflow_sequence: Arc<AtomicU64>,
@@ -1088,6 +1091,10 @@ pub fn publish_event(bus: &EventBus, event: &str, data: Value) -> u64 {
     };
     state.sequence = state.sequence.saturating_add(1);
     let sequence = state.sequence;
+    let terminal_id = data
+        .get("terminal_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let line: Arc<str> = json!({"event":event,"sequence":sequence,"data":data})
         .to_string()
         .into();
@@ -1108,6 +1115,11 @@ pub fn publish_event(bus: &EventBus, event: &str, data: Value) -> u64 {
         if subscriber.filter == EventFilter::TerminalBackend && !event.starts_with("terminal.") {
             return true;
         }
+        if subscriber.terminal_id.is_some()
+            && subscriber.terminal_id.as_deref() != terminal_id.as_deref()
+        {
+            return true;
+        }
         match subscriber.sender.try_send(line.clone()) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
@@ -1126,12 +1138,28 @@ pub fn publish_event(bus: &EventBus, event: &str, data: Value) -> u64 {
     sequence
 }
 
-fn filter_accepts_line(filter: EventFilter, line: &str) -> bool {
-    filter == EventFilter::All
-        || serde_json::from_str::<Value>(line)
-            .ok()
-            .and_then(|value| value.get("event")?.as_str().map(str::to_owned))
+fn filter_accepts_line(filter: EventFilter, terminal_id: Option<&str>, line: &str) -> bool {
+    if filter == EventFilter::All && terminal_id.is_none() {
+        return true;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    if filter == EventFilter::TerminalBackend
+        && !value
+            .get("event")
+            .and_then(Value::as_str)
             .is_some_and(|event| event.starts_with("terminal."))
+    {
+        return false;
+    }
+    terminal_id.is_none_or(|terminal_id| {
+        value
+            .get("data")
+            .and_then(|data| data.get("terminal_id"))
+            .and_then(Value::as_str)
+            == Some(terminal_id)
+    })
 }
 
 #[cfg(test)]
@@ -1144,12 +1172,13 @@ fn subscribe_from(
     filter: EventFilter,
     after_sequence: Option<u64>,
 ) -> Option<EventSubscription> {
-    subscribe_from_capacity(bus, filter, after_sequence, EVENT_QUEUE_CAPACITY)
+    subscribe_from_capacity(bus, filter, None, after_sequence, EVENT_QUEUE_CAPACITY)
 }
 
 fn subscribe_from_capacity(
     bus: &EventBus,
     filter: EventFilter,
+    terminal_id: Option<String>,
     after_sequence: Option<u64>,
     queue_capacity: usize,
 ) -> Option<EventSubscription> {
@@ -1172,7 +1201,7 @@ fn subscribe_from_capacity(
             .iter()
             .filter(|(sequence, line)| {
                 after_sequence.is_some_and(|after| *sequence > after)
-                    && filter_accepts_line(filter, line)
+                    && filter_accepts_line(filter, terminal_id.as_deref(), line)
             })
             .map(|(_, line)| line.clone())
             .collect()
@@ -1180,6 +1209,7 @@ fn subscribe_from_capacity(
     state.subscribers.push(EventSubscriber {
         id,
         filter,
+        terminal_id,
         sender,
         active: active.clone(),
         overflow_sequence: overflow_sequence.clone(),
@@ -1605,6 +1635,12 @@ fn handle_terminal_stream(
     event_tx: &Sender<AppEvent>,
     bus: &EventBus,
 ) {
+    // Narrow the small observer queue before registering it: a burst from
+    // other terminals must not evict this stream on the app loop.
+    let requested_terminal = params
+        .get("terminal_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let Some(_stream_permit) = TerminalStreamPermit::acquire() else {
         let mut writer = writer;
         let response = json!({"id":id,"error":{"code":"limit_exceeded",
@@ -1616,6 +1652,7 @@ fn handle_terminal_stream(
     let Some(subscription) = subscribe_from_capacity(
         bus,
         EventFilter::TerminalBackend,
+        requested_terminal.clone(),
         None,
         crate::terminal::backend::OBSERVER_QUEUE_CAPACITY,
     ) else {
@@ -1655,6 +1692,15 @@ fn handle_terminal_stream(
             return;
         }
     };
+    if requested_terminal.as_deref() != Some(target.terminal_id.as_str()) {
+        unsubscribe(bus, subscription.id);
+        let mut writer = writer;
+        let response = json!({"id":id,"error":{"code":"stale_terminal",
+            "message":"terminal identity no longer matches the requested stream"}})
+        .to_string();
+        let _ = write_response(&mut writer, id, &response);
+        return;
+    }
     let _control_lease = if control {
         match TerminalControlLease::acquire(&target.terminal_id) {
             Some(lease) => Some(lease),
@@ -1765,14 +1811,31 @@ fn handle_terminal_stream(
         active.store(false, Ordering::Release);
     }
 
+    // On Windows a forwarder writes on this same connection. set_timeouts
+    // would put PIPE_NOWAIT on that shared handle; poll with PeekNamedPipe and
+    // leave the pipe blocking, matching read_initial_frame.
+    #[cfg(not(windows))]
     let timeout_mode = reader
         .get_ref()
         .set_timeouts(std::time::Duration::from_millis(100))
         .ok();
+    #[cfg(windows)]
+    let timeout_mode: Option<transport::TimeoutMode> = None;
     let mut chunk = [0_u8; 4096];
     let mut control_buffer = Vec::new();
     let mut uploads = crate::terminal::upload::UploadState::new();
     while active.load(Ordering::Acquire) {
+        #[cfg(windows)]
+        if reader.buffer().is_empty() {
+            match reader.get_ref().recv_has_data() {
+                Ok(false) => {
+                    thread::sleep(std::time::Duration::from_millis(25));
+                    continue;
+                }
+                Ok(true) => {}
+                Err(_) => break,
+            }
+        }
         match reader.read(&mut chunk) {
             Ok(0)
                 if timeout_mode == Some(transport::TimeoutMode::Nonblocking)
@@ -3854,6 +3917,96 @@ mod tests {
             .send(json!({"id":request.id,"result":{"type":"ok"}}).to_string())
             .unwrap();
         assert!(client.join().unwrap().contains("\"type\":\"ok\""));
+    }
+
+    /// A live terminal stream's queue holds only its own terminal's events.
+    /// Cross-terminal bursts must not evict it on the app loop.
+    #[test]
+    fn terminal_stream_subscription_is_scoped_to_one_terminal() {
+        let bus = new_bus();
+        let stream = subscribe_from_capacity(
+            &bus,
+            EventFilter::TerminalBackend,
+            Some("watched".into()),
+            None,
+            crate::terminal::backend::OBSERVER_QUEUE_CAPACITY,
+        )
+        .unwrap();
+        for index in 0..crate::terminal::backend::OBSERVER_QUEUE_CAPACITY + 4 {
+            publish_event(
+                &bus,
+                "terminal.output_ready",
+                json!({"terminal_id":"other","index":index}),
+            );
+        }
+        assert!(stream.active.load(Ordering::Acquire));
+        assert_eq!(stream.overflow_sequence.load(Ordering::Acquire), 0);
+        let received: Vec<Value> = stream
+            .receiver
+            .try_iter()
+            .map(|line| serde_json::from_str(&line).unwrap())
+            .collect();
+        assert!(received.is_empty());
+
+        publish_event(
+            &bus,
+            "terminal.output_ready",
+            json!({"terminal_id":"watched","content_revision":1}),
+        );
+        let frame: Value = serde_json::from_str(&stream.receiver.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["data"]["terminal_id"], "watched");
+        assert!(stream.active.load(Ordering::Acquire));
+    }
+
+    /// A terminal stream never receives events from another terminal, even
+    /// when replay history contains them.
+    #[test]
+    fn terminal_stream_replay_is_scoped_to_one_terminal() {
+        let bus = new_bus();
+        publish_event(
+            &bus,
+            "terminal.output_ready",
+            json!({"terminal_id":"other","content_revision":1}),
+        );
+        publish_event(
+            &bus,
+            "terminal.output_ready",
+            json!({"terminal_id":"watched","content_revision":2}),
+        );
+        let stream = subscribe_from_capacity(
+            &bus,
+            EventFilter::TerminalBackend,
+            Some("watched".into()),
+            Some(0),
+            crate::terminal::backend::OBSERVER_QUEUE_CAPACITY,
+        )
+        .unwrap();
+        assert_eq!(stream.replay.len(), 1);
+        let replayed: Value = serde_json::from_str(&stream.replay[0]).unwrap();
+        assert_eq!(replayed["data"]["terminal_id"], "watched");
+    }
+
+    /// A true slow consumer still sheds its bounded queue and reports resync.
+    #[test]
+    fn terminal_stream_subscription_sheds_its_own_overflow() {
+        let bus = new_bus();
+        let stream = subscribe_from_capacity(
+            &bus,
+            EventFilter::TerminalBackend,
+            Some("watched".into()),
+            None,
+            crate::terminal::backend::OBSERVER_QUEUE_CAPACITY,
+        )
+        .unwrap();
+        for index in 0..=crate::terminal::backend::OBSERVER_QUEUE_CAPACITY {
+            publish_event(
+                &bus,
+                "terminal.output_ready",
+                json!({"terminal_id":"watched","index":index}),
+            );
+        }
+        assert!(!stream.active.load(Ordering::Acquire));
+        assert!(stream.overflow_sequence.load(Ordering::Acquire) > 0);
     }
 
     #[test]

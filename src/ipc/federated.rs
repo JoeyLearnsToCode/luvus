@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender as Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -469,16 +470,184 @@ fn note_catalog_revision(dock: &mut DockState, revision: u64) -> bool {
     true
 }
 
+/// Resolve an in-process local-session switch to the prepared server socket,
+/// the destination name, and the machine catalog owned by that named session.
+fn session_switch_target(
+    name: &str,
+) -> Result<(std::path::PathBuf, Vec<MachineProfile>, Option<String>)> {
+    let selected = crate::session::parse_target_name(name).map_err(anyhow::Error::msg)?;
+    let sock = crate::session::client_socket_path_for(selected.as_deref());
+    let profiles = crate::machine::catalog::load_for(selected.as_deref())
+        .map(|loaded| loaded.catalog.machines)
+        .unwrap_or_default();
+    Ok((sock, profiles, selected))
+}
+
+/// Reconnect to the prepared local server in process. All fallible work stays
+/// here so a failed handoff still unwinds through `run`'s terminal cleanup.
+fn reconnect_session(
+    name: &str,
+    input: &InputRoute,
+) -> Result<(crate::ipc::transport::Conn, Vec<MachineProfile>)> {
+    // Park the sole terminal reader before the retired channel is dropped, so
+    // an event arriving during the handoff cannot stop the input thread.
+    input.replace(None);
+    let (sock, profiles, selected) = session_switch_target(name)?;
+    // The selector prepared the target server before emitting SwitchSession.
+    // Never resolve through an inherited pane socket.
+    let stream = crate::ipc::transport::connect_timeout(&sock, Duration::from_secs(5))?;
+    crate::session::set_selected_name(selected.as_deref());
+    Ok((stream, profiles))
+}
+
+#[derive(Clone, Default)]
+struct InputRoute {
+    events: Arc<Mutex<Option<Sender<ShellEvent>>>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl InputRoute {
+    /// Install the channel owned by one local handshake. `None` parks the sole
+    /// input reader during a handoff.
+    fn replace(&self, events: Option<Sender<ShellEvent>>) {
+        *self.events.lock().unwrap_or_else(|error| error.into_inner()) = events;
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.replace(None);
+    }
+
+    fn send(&self, event: Event) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(message) = super::client::event_message(event) else {
+            return true;
+        };
+        self.events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .is_none_or(|events| events.send(ShellEvent::Input(message)).is_ok())
+    }
+}
+
+#[derive(Default)]
+struct ShellInput {
+    route: InputRoute,
+    started: bool,
+    colors: Arc<Mutex<Option<crate::terminal::theme_probe::TerminalColors>>>,
+    graphics_supported: bool,
+    #[cfg(windows)]
+    windows_input_mode: Option<crate::terminal::host_input::WindowsInputModeGuard>,
+}
+
+impl ShellInput {
+    fn close(&mut self) {
+        self.route.close();
+        #[cfg(windows)]
+        drop(self.windows_input_mode.take());
+    }
+}
+
+/// Start the sole stdin reader once, after the keyboard-enhancement query, so
+/// a local-session handoff never leaves a retired thread reading the console.
+fn start_shell_input(
+    input: &mut ShellInput,
+    pending: Vec<Event>,
+    #[cfg(not(windows))] partial: crate::terminal::theme_probe::ColorAccumulator,
+) -> Result<()> {
+    let route = input.route.clone();
+    let colors = Arc::clone(&input.colors);
+    #[cfg(not(windows))]
+    let reports = route.clone();
+    std::thread::Builder::new()
+        .name("client-input".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            #[cfg(not(windows))]
+            crate::terminal::theme_probe::set_host_report_handler(move |report| {
+                let message = match report {
+                    crate::terminal::theme_probe::HostReport::Graphics(supported) => {
+                        super::client::remember_graphics_supported(supported);
+                        ClientMessage::HostGraphics { supported }
+                    }
+                };
+                let events = reports
+                    .events
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone();
+                let _ = events.map(|events| events.send(ShellEvent::Input(message)));
+            });
+            let send = |event| route.send(event);
+            #[cfg(windows)]
+            {
+                let _ = colors;
+                crate::terminal::host_input::run_input_loop(pending, send);
+            }
+            #[cfg(not(windows))]
+            crate::terminal::theme_probe::run_input_loop(pending, partial, send, |new_colors| {
+                if let Ok(mut cached) = colors.lock() {
+                    *cached = Some(new_colors.clone());
+                }
+                let events = route
+                    .events
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone();
+                events.is_none_or(|events| {
+                    events
+                        .send(ShellEvent::Input(ClientMessage::TerminalColors(Some(
+                            new_colors,
+                        ))))
+                        .is_ok()
+                })
+            });
+        })?;
+    input.started = true;
+    Ok(())
+}
+
 pub(super) fn run(
-    reader: crate::ipc::transport::Conn,
-    writer: crate::ipc::transport::Conn,
-    profiles: Vec<MachineProfile>,
+    mut reader: crate::ipc::transport::Conn,
+    mut writer: crate::ipc::transport::Conn,
+    mut profiles: Vec<MachineProfile>,
 ) -> Result<()> {
     let _logging = crate::logging::init(crate::logging::Role::Client);
     let mut terminal = ratatui::init();
     crate::install_tui_panic_hook();
     let mut host_cursor = super::client::AppliedHostCursor::default();
-    let result = run_inner(reader, writer, profiles, &mut terminal, &mut host_cursor);
+    let mut input = ShellInput::default();
+    // A local named-session switch reconnects in process. Restoring the
+    // terminal or spawning a successor here detaches the Windows client instead
+    // of handing its display and input to the selected server.
+    let result = loop {
+        let exit = run_inner(
+            reader,
+            writer,
+            profiles,
+            &mut terminal,
+            &mut host_cursor,
+            &mut input,
+        );
+        match exit {
+            Ok(super::client::ClientExit::SwitchSession(name)) => {
+                match reconnect_session(&name, &input.route) {
+                    Ok((stream, next_profiles)) => {
+                        reader = stream.clone();
+                        writer = stream;
+                        profiles = next_profiles;
+                        continue;
+                    }
+                    Err(error) => break Err(error),
+                }
+            }
+            result => break result,
+        }
+    };
+    input.close();
     let _ = execute!(
         std::io::stdout(),
         crossterm::event::PopKeyboardEnhancementFlags,
@@ -488,7 +657,8 @@ pub(super) fn run(
     );
     let _ = super::client::restore_applied_host_cursor(&mut std::io::stdout(), &host_cursor);
     ratatui::restore();
-    match result? {
+    let result = result?;
+    match result {
         super::client::ClientExit::Done => Ok(()),
         super::client::ClientExit::Detached => {
             crate::print_detached_status(crate::i18n::cli::Context::configured());
@@ -504,9 +674,7 @@ pub(super) fn run(
             crate::cli::print_status_card("Luvus session", &rows);
             Ok(())
         }
-        super::client::ClientExit::SwitchSession(name) => {
-            super::client::switch_session_process(&name)
-        }
+        super::client::ClientExit::SwitchSession(_) => Ok(()),
     }
 }
 
@@ -532,12 +700,15 @@ struct LocalNegotiation {
     probe: crate::terminal::theme_probe::ProbeResult,
 }
 
-/// Performs the local attach handshake through `CellPixels`.
+/// Performs the local attach handshake through `CellPixels`. Probing and stdin
+/// ownership stay with the client across local-session switches: only the first
+/// handshake may ask the terminal, later ones replay cached answers.
 fn negotiate_local(
     reader: crate::ipc::transport::Conn,
     writer: &mut crate::ipc::transport::Conn,
     (cols, rows): (u16, u16),
     generation: u64,
+    input: &mut ShellInput,
     probe_terminal_colors: impl FnOnce() -> crate::terminal::theme_probe::ProbeResult,
     probe_kitty_graphics: impl FnOnce() -> (Option<bool>, Vec<ratatui::crossterm::event::Event>),
     probe_cell_size: impl FnOnce() -> (Option<(u16, u16)>, Vec<ratatui::crossterm::event::Event>),
@@ -564,35 +735,44 @@ fn negotiate_local(
     // EndpointIdentity after Ready, so read it before sending negotiation data.
     let (events_tx, events_rx) = mpsc::sync_channel(8);
     start_local_reader(reader, events_tx.clone(), generation)?;
-    let mut probe = if probe_terminal {
-        probe_terminal_colors()
-    } else {
-        crate::terminal::theme_probe::ProbeResult::default()
-    };
+    let mut probe = crate::terminal::theme_probe::ProbeResult::default();
+    if probe_terminal && !input.started {
+        probe = probe_terminal_colors();
+        if let Ok(mut colors) = input.colors.lock() {
+            *colors = probe.colors.clone();
+        }
+    }
     if probe_terminal {
-        protocol::write_message(writer, &ClientMessage::TerminalColors(probe.colors.clone()))?;
+        let colors = input
+            .colors
+            .lock()
+            .map(|colors| colors.clone())
+            .unwrap_or_default();
+        protocol::write_message(writer, &ClientMessage::TerminalColors(colors))?;
     }
     // Graphics off: never ask the terminal. A remote session that has them on
     // asks later through `request_kitty_graphics`.
-    let mut graphics_supported = false;
-    if probe_graphics {
+    if probe_graphics && !input.started {
         let (graphics, extra) = probe_kitty_graphics();
         probe.pending.extend(extra);
-        graphics_supported = graphics == Some(true);
-        super::client::remember_graphics_supported(graphics_supported);
+        input.graphics_supported = graphics == Some(true);
+        super::client::remember_graphics_supported(input.graphics_supported);
         if crate::terminal::kitty_graphics::cell_size_query_required(
-            graphics_supported,
+            input.graphics_supported,
             super::client::reported_ioctl_cells(),
         ) {
             let (cells, extra) = probe_cell_size();
             probe.pending.extend(extra);
             super::client::remember_cell_fallback(cells);
         }
+    } else if probe_graphics {
+        let _ = crate::terminal::theme_probe::request_kitty_graphics(&mut std::io::stdout());
+        input.graphics_supported = super::client::graphics_supported();
     }
     protocol::write_message(
         writer,
         &ClientMessage::HostGraphics {
-            supported: graphics_supported,
+            supported: input.graphics_supported,
         },
     )?;
     protocol::write_message(writer, &super::client::cell_pixels_message())?;
@@ -609,6 +789,7 @@ fn run_inner(
     profiles: Vec<MachineProfile>,
     terminal: &mut DefaultTerminal,
     host_cursor: &mut super::client::AppliedHostCursor,
+    input: &mut ShellInput,
 ) -> Result<super::client::ClientExit> {
     let truecolor = protocol::truecolor_supported();
     let host_terminal_shares_local_filesystem =
@@ -624,6 +805,7 @@ fn run_inner(
         &mut writer,
         (size.width, size.height),
         local_generation,
+        input,
         crate::terminal::theme_probe::probe,
         crate::terminal::theme_probe::probe_kitty_graphics,
         crate::terminal::theme_probe::probe_host_cell_size,
@@ -654,24 +836,23 @@ fn run_inner(
         crossterm::terminal::SetTitle(crate::window_title())
     );
     #[cfg(windows)]
-    let _windows_input_mode = crate::terminal::host_input::enable_input_mode();
-    crate::push_key_protocol();
+    if input.windows_input_mode.is_none() {
+        input.windows_input_mode = Some(crate::terminal::host_input::enable_input_mode());
+    }
     // Crossterm's keyboard-enhancement query and event reader share one global
-    // lock. Start input only after the query, matching the ordinary thin-client
-    // path, or attachment can remain on a blank alternate screen until a key
-    // event happens to release the reader.
-    let host_colors = Arc::new(Mutex::new(probe.colors.clone()));
-    #[cfg(not(windows))]
-    let partial = local_reader_partial(&probe);
-    #[cfg(windows)]
-    start_input_reader(probe.pending, events_tx.clone(), host_colors.clone())?;
-    #[cfg(not(windows))]
-    start_input_reader(
-        probe.pending,
-        partial,
-        events_tx.clone(),
-        host_colors.clone(),
-    )?;
+    // lock. Start the sole input reader once, after the query, or attachment can
+    // remain on a blank alternate screen until a key event releases the reader.
+    let host_colors = Arc::clone(&input.colors);
+    input.route.replace(Some(events_tx.clone()));
+    if !input.started {
+        crate::push_key_protocol();
+        #[cfg(not(windows))]
+        let partial = local_reader_partial(&probe);
+        #[cfg(windows)]
+        start_shell_input(input, probe.pending)?;
+        #[cfg(not(windows))]
+        start_shell_input(input, probe.pending, partial)?;
+    }
 
     let mut candidate: Option<SurfaceCandidate> = None;
     let mut pending_endpoint: Option<Endpoint> = None;
@@ -1168,55 +1349,6 @@ fn local_reader_partial(
     probe: &crate::terminal::theme_probe::ProbeResult,
 ) -> crate::terminal::theme_probe::ColorAccumulator {
     probe.partial.clone()
-}
-
-fn start_input_reader(
-    pending: Vec<Event>,
-    #[cfg(not(windows))] partial: crate::terminal::theme_probe::ColorAccumulator,
-    events: Sender<ShellEvent>,
-    host_colors: Arc<Mutex<Option<crate::terminal::theme_probe::TerminalColors>>>,
-) -> Result<()> {
-    std::thread::Builder::new()
-        .name("client-input".to_string())
-        .stack_size(256 * 1024)
-        .spawn(move || {
-            #[cfg(not(windows))]
-            {
-                let reports = events.clone();
-                crate::terminal::theme_probe::set_host_report_handler(move |report| {
-                    let message = match report {
-                        crate::terminal::theme_probe::HostReport::Graphics(supported) => {
-                            super::client::remember_graphics_supported(supported);
-                            ClientMessage::HostGraphics { supported }
-                        }
-                    };
-                    let _ = reports.send(ShellEvent::Input(message));
-                });
-            }
-            let send = |event| {
-                super::client::event_message(event)
-                    .is_none_or(|message| events.send(ShellEvent::Input(message)).is_ok())
-            };
-            #[cfg(windows)]
-            {
-                let _ = host_colors;
-                crate::terminal::host_input::run_input_loop(pending, send);
-            }
-            #[cfg(not(windows))]
-            {
-                crate::terminal::theme_probe::run_input_loop(pending, partial, send, |colors| {
-                    if let Ok(mut cached) = host_colors.lock() {
-                        *cached = Some(colors.clone());
-                    }
-                    events
-                        .send(ShellEvent::Input(ClientMessage::TerminalColors(Some(
-                            colors,
-                        ))))
-                        .is_ok()
-                });
-            }
-        })?;
-    Ok(())
 }
 
 fn start_due_links(
@@ -6917,6 +7049,28 @@ mod tests {
     }
 
     #[test]
+    fn session_switch_target_uses_the_destination_namespace() {
+        let _env = crate::persist::test_env("federated-session-switch-target");
+        let mut target = crate::machine::catalog::Catalog::default();
+        target
+            .machines
+            .push(MachineProfile::new("target-box".into(), "dev@target-box".into()));
+        let target_path = crate::session::session_dir_for(Some("target")).join("machines.json");
+        std::fs::create_dir_all(target_path.parent().unwrap()).unwrap();
+        std::fs::write(&target_path, serde_json::to_vec(&target).unwrap()).unwrap();
+
+        let (sock, profiles, selected) = session_switch_target("target").unwrap();
+        assert_eq!(
+            sock,
+            crate::session::client_socket_path_for(Some("target"))
+        );
+        assert_eq!(selected.as_deref(), Some("target"));
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, "target-box");
+        assert_eq!(crate::session::display_name(), "default");
+    }
+
+    #[test]
     fn local_negotiation_reads_server_identity_before_sending_metadata() {
         // Windows named-pipe flushes wait for the peer to read. The server sends
         // EndpointIdentity after Ready, so a client that writes CellPixels before
@@ -6948,11 +7102,13 @@ mod tests {
             let graphics_probe_flag = graphics_probed.clone();
             std::thread::spawn(move || {
                 let mut writer = client.clone();
+                let mut input = ShellInput::default();
                 let result = negotiate_local(
                     client,
                     &mut writer,
                     (80, 24),
                     0,
+                    &mut input,
                     crate::terminal::theme_probe::ProbeResult::default,
                     || {
                         graphics_probe_flag.store(true, std::sync::atomic::Ordering::Release);

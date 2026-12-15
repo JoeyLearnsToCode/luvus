@@ -167,6 +167,14 @@ pub fn active_name() -> Option<String> {
         .filter(|name| validate_name(name).is_ok())
 }
 
+/// Select a named session for this client process after an in-process switch.
+pub fn set_selected_name(name: Option<&str>) {
+    match name {
+        Some(name) => std::env::set_var(SESSION_ENV_VAR, name),
+        None => std::env::remove_var(SESSION_ENV_VAR),
+    }
+}
+
 pub fn display_name() -> String {
     active_name().unwrap_or_else(|| DEFAULT_SESSION_NAME.to_string())
 }
@@ -880,6 +888,20 @@ mod tests {
             crate::persist::cli_socket_path(),
             PathBuf::from("/tmp/inherited.sock")
         );
+    }
+
+    #[test]
+    fn selected_name_switches_derived_paths() {
+        let _env = crate::persist::test_env("session-selected-name");
+        set_selected_name(Some("target"));
+        assert_eq!(active_name().as_deref(), Some("target"));
+        assert_eq!(
+            crate::persist::config_dir().join("sessions/target"),
+            session_dir_for(Some("target"))
+        );
+        set_selected_name(None);
+        assert_eq!(display_name(), DEFAULT_SESSION_NAME);
+        assert_eq!(active_dir(), crate::persist::config_dir());
     }
 
     #[test]

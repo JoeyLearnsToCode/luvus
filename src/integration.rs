@@ -749,7 +749,7 @@ mod tests {
             )
             .unwrap()
         );
-        for event in ["SessionStart", "Notification", "Stop", "UserPromptSubmit"] {
+        for event in ["SessionStart", "Notification", "Stop", "SubagentStop", "UserPromptSubmit"] {
             assert_eq!(
                 settings["hooks"][event]
                     .as_array()
@@ -768,7 +768,7 @@ mod tests {
         let cleaned: Value =
             serde_json::from_str(&fs::read_to_string(tmp.join("settings.json")).unwrap()).unwrap();
         assert_eq!(cleaned["hooks"]["PreToolUse"], settings["hooks"]["PreToolUse"]);
-        for event in ["SessionStart", "Notification", "Stop", "UserPromptSubmit"] {
+        for event in ["SessionStart", "Notification", "Stop", "SubagentStop", "UserPromptSubmit"] {
             assert_eq!(
                 cleaned["hooks"][event]
                     .as_array()

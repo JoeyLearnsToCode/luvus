@@ -20,7 +20,7 @@ pub(super) const OPERATIONS: IntegrationOperations = IntegrationOperations {
 };
 
 /// Hook events registered besides `SessionStart`.
-const EVENTS: [&str; 3] = ["Notification", "Stop", "UserPromptSubmit"];
+const EVENTS: [&str; 4] = ["Notification", "Stop", "SubagentStop", "UserPromptSubmit"];
 /// A submitted prompt rides in the UserPromptSubmit payload, so the bound is
 /// wide. A larger payload is ignored.
 const MAX_HOOK_PAYLOAD: u64 = 1024 * 1024;
@@ -92,7 +92,9 @@ fn environment_matches(var: impl Fn(&str) -> Option<OsString>) -> bool {
 
 /// The request one CodeBuddy hook payload makes: a lifecycle event becomes
 /// `pane.report_event`, and any other event with a session id becomes
-/// `pane.report_session`.
+/// `pane.report_session`. CodeBuddy's hook input names the event
+/// `hook_event_name` and the session `session_id`; UserPromptSubmit carries
+/// the submitted text in `prompt` rather than `message`.
 fn hook_request(input: &[u8], pane: Option<&str>) -> Option<(&'static str, Value)> {
     if input.len() as u64 > MAX_HOOK_PAYLOAD {
         return None;
@@ -106,14 +108,13 @@ fn hook_request(input: &[u8], pane: Option<&str>) -> Option<(&'static str, Value
     };
     let mut params = Map::new();
     params.insert("agent".into(), super::DESCRIPTOR.id.into());
-    let event = text("hook_event_name")
-        .or_else(|| text("event"))
-        .unwrap_or("");
+    let event = text("hook_event_name").unwrap_or("");
     let method = if matches!(
         event,
         "Notification" | "Stop" | "SubagentStop" | "UserPromptSubmit"
     ) {
         let message: String = text("message")
+            .or_else(|| text("prompt"))
             .unwrap_or("")
             .chars()
             .take(MAX_MESSAGE_CHARS)
@@ -126,9 +127,7 @@ fn hook_request(input: &[u8], pane: Option<&str>) -> Option<(&'static str, Value
         );
         "pane.report_event"
     } else {
-        let session = text("session_id")
-            .or_else(|| text("sessionId"))
-            .or_else(|| text("id"))?;
+        let session = text("session_id")?;
         params.insert("session_id".into(), session.into());
         "pane.report_session"
     };
@@ -179,10 +178,34 @@ mod tests {
             ))
         );
         assert_eq!(
-            hook_request(br#"{"event":"SessionStart","sessionId":"abc-123"}"#, None),
+            hook_request(
+                br#"{"hook_event_name":"SubagentStop","session_id":"abc-123","stop_hook_active":true}"#,
+                Some("7")
+            ),
             Some((
-                "pane.report_session",
-                json!({"agent": "codebuddy", "session_id": "abc-123"})
+                "pane.report_event",
+                json!({
+                    "agent": "codebuddy",
+                    "kind": "SubagentStop",
+                    "message": "",
+                    "notification_type": "",
+                    "pane": "7",
+                })
+            ))
+        );
+        assert_eq!(
+            hook_request(
+                br#"{"hook_event_name":"UserPromptSubmit","session_id":"abc-123","prompt":"Write a function"}"#,
+                None
+            ),
+            Some((
+                "pane.report_event",
+                json!({
+                    "agent": "codebuddy",
+                    "kind": "UserPromptSubmit",
+                    "message": "Write a function",
+                    "notification_type": "",
+                })
             ))
         );
         assert_eq!(
@@ -218,6 +241,7 @@ mod tests {
         for rejected in [
             &br#"{"hook_event_name":"SessionStart"}"#[..],
             br#"{"hook_event_name":"SessionStart","session_id":""}"#,
+            br#"{"event":"SessionStart","sessionId":"abc-123"}"#,
             br#"not json"#,
         ] {
             assert_eq!(hook_request(rejected, None), None);

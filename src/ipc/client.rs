@@ -886,11 +886,7 @@ impl InputRoute {
 /// retain their existing arguments and SSH options.
 pub(super) fn switch_session_process(name: &str) -> Result<()> {
     crate::session::validate_name(name).map_err(anyhow::Error::msg)?;
-    let raw: Vec<String> = std::env::args().collect();
-    let args = switched_args(&raw, name);
-    let exe = std::env::current_exe()?;
-    let mut command = std::process::Command::new(exe);
-    command.args(args).env_remove("LUVUS_SOCKET_PATH");
+    let mut command = switched_process_command(&std::env::args().collect::<Vec<_>>(), name)?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -901,6 +897,20 @@ pub(super) fn switch_session_process(name: &str) -> Result<()> {
         command.spawn()?;
         Ok(())
     }
+}
+
+/// Build the successor command without pane-local environment markers. The
+/// successor is a client of the destination server, not a pane child; inherited
+/// markers would trigger the nested-client guard and hide its console window on
+/// Windows.
+fn switched_process_command(raw: &[String], name: &str) -> Result<std::process::Command> {
+    let args = switched_args(raw, name);
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
+        .args(args)
+        .env_remove("LUVUS_SOCKET_PATH")
+        .env_remove("LUVUS_ENV");
+    Ok(command)
 }
 
 fn switched_args(raw: &[String], name: &str) -> Vec<String> {
@@ -2705,6 +2715,23 @@ mod render_tests {
             event_message_with_image(Event::Key(key), || None),
             Some(ClientMessage::Key(fallback)) if fallback == key
         ));
+    }
+
+    #[test]
+    fn session_handoff_clears_pane_local_environment() {
+        let command = switched_process_command(&["luvus".to_string()], "new").unwrap();
+        let removed: Vec<_> = command
+            .get_envs()
+            .filter(|(key, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        assert!(removed.contains(&"LUVUS_SOCKET_PATH".to_string()));
+        assert!(removed.contains(&"LUVUS_ENV".to_string()));
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["--session", "new"]);
     }
 
     #[test]

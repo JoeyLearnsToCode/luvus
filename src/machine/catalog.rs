@@ -176,6 +176,12 @@ pub(crate) fn load() -> Result<LoadedCatalog> {
     load_from(&path())
 }
 
+/// Read a named session's owner-local catalog without changing the selected
+/// namespace. Used by a client handing its display to another local server.
+pub(crate) fn load_for(session: Option<&str>) -> Result<LoadedCatalog> {
+    load_from(&crate::session::session_dir_for(session).join("machines.json"))
+}
+
 fn load_from(path: &Path) -> Result<LoadedCatalog> {
     let file = match File::open(path) {
         Ok(file) => file,

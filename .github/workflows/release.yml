@@ -108,13 +108,16 @@ jobs:
           release: '14.4'
           arch: x86_64
           mem: 8192
-          envs: 'GITHUB_REF_NAME RELEASE_VERSION CARGO_NET_RETRY CARGO_HTTP_MULTIPLEXING'
+          envs: 'GITHUB_REF_NAME CARGO_NET_RETRY CARGO_HTTP_MULTIPLEXING'
           copyback: true
           prepare: |
             set -eu
-            pkg install -y rust git python3 pkgconf sqlite3
+            # FreeBSD base has only sh; bash and perl come from packages.
+            pkg install -y rust git python3 pkgconf sqlite3 bash perl5
           run: |
             set -eu
+            # Package-installed bash/perl live in /usr/local/bin.
+            export PATH="/usr/local/bin:$PATH"
             bash scripts/sync-version-from-tag.sh
             target=x86_64-unknown-freebsd
             archive="luvus-${GITHUB_REF_NAME}-${target}.tar.gz"
@@ -199,7 +202,12 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.v.outputs.version }}
         run: |
+          # RPM versions forbid '-' (rpm-rs allows only alphanumerics and
+          # . _ + % { } ~ ^). Use '~' so a pre-release sorts before the final
+          # version; --output keeps the asset name tied to the tag.
+          rpm_version="${RELEASE_VERSION//-/~}"
           cargo generate-rpm --target ${{ matrix.target }} \
+            -s "version = \"$rpm_version\"" \
             --output "luvus-${RELEASE_VERSION}-${{ matrix.target }}.rpm"
       - name: Stage native packages
         run: |

@@ -204,8 +204,9 @@ jobs:
         run: |
           # RPM versions forbid '-' (rpm-rs allows only alphanumerics and
           # . _ + % { } ~ ^). Use '~' so a pre-release sorts before the final
-          # version; --output keeps the asset name tied to the tag.
-          rpm_version="${RELEASE_VERSION//-/~}"
+          # version; --output keeps the asset name tied to the tag. Escape the
+          # tilde so bash does not expand it to $HOME inside the substitution.
+          rpm_version="${RELEASE_VERSION//-/\~}"
           cargo generate-rpm --target ${{ matrix.target }} \
             -s "version = \"$rpm_version\"" \
             --output "luvus-${RELEASE_VERSION}-${{ matrix.target }}.rpm"

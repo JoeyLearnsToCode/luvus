@@ -32,6 +32,12 @@ jobs:
             os: windows-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      # `env!("CARGO_PKG_VERSION")` is baked in at compile time, so the manifest
+      # — not the tag — decides what `luvus -V` prints. Refuse a release whose
+      # tag and Cargo.toml disagree, then keep Cargo.lock in step for `--locked`.
+      - name: Sync version from tag
+        shell: bash
+        run: bash scripts/sync-version-from-tag.sh
       # Builds (cross-compiling musl/aarch64 via `cross` automatically) and
       # packages `luvus-<tag>-<target>.{tar.gz,zip}` plus its checksum.
       - id: package
@@ -102,13 +108,14 @@ jobs:
           release: '14.4'
           arch: x86_64
           mem: 8192
-          envs: 'GITHUB_REF_NAME CARGO_NET_RETRY CARGO_HTTP_MULTIPLEXING'
+          envs: 'GITHUB_REF_NAME RELEASE_VERSION CARGO_NET_RETRY CARGO_HTTP_MULTIPLEXING'
           copyback: true
           prepare: |
             set -eu
             pkg install -y rust git python3 pkgconf sqlite3
           run: |
             set -eu
+            bash scripts/sync-version-from-tag.sh
             target=x86_64-unknown-freebsd
             archive="luvus-${GITHUB_REF_NAME}-${target}.tar.gz"
             checksum="luvus-${GITHUB_REF_NAME}-${target}.sha256"
@@ -162,6 +169,9 @@ jobs:
             arch: arm64
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Sync version from tag
+        shell: bash
+        run: bash scripts/sync-version-from-tag.sh
       - name: Install Rust target
         run: rustup target add ${{ matrix.target }}
       - name: Install cross + cargo-deb (prebuilt)

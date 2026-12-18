@@ -10,6 +10,11 @@ use super::catalog::{validate_destination, validate_remote_binary, MachineProfil
 const SSH_CONNECT_TIMEOUT_SECONDS: u64 = 10;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Executable names resolved through the remote shell's `PATH`. POSIX systems
+/// normally install `luvus`; Windows resolves `luvus` through its executable
+/// extensions (such as `.exe`), and wrappers may use `.cmd`, `.bat`, or `.com`.
+const PATH_PROBE_NAMES: &[&str] = &["luvus", "luvus.exe", "luvus.cmd", "luvus.bat", "luvus.com"];
+
 #[derive(Debug, Deserialize)]
 struct ProbeResponse {
     protocol_version: Option<u32>,
@@ -88,9 +93,11 @@ pub(crate) fn prepare(profile: &MachineProfile) -> Result<ProbeResult> {
     }
 
     // A bare command is the one discovery path shared by POSIX and Windows
-    // OpenSSH servers. The probe returns the absolute executable path that is
-    // saved for subsequent non-interactive links.
-    let path_probe = verified_probe(&profile.destination, "luvus", None);
+    // OpenSSH servers. The remote shell resolves it through PATH (including
+    // PATHEXT executable extensions on Windows), and the probe returns the
+    // absolute executable path that is saved for subsequent non-interactive
+    // links.
+    let path_probe = probe_path(&profile.destination);
     if let Ok(probe) = path_probe {
         return Ok(probe);
     }
@@ -118,6 +125,38 @@ fn verified_probe(
 ) -> Result<ProbeResult> {
     let response = probe(destination, invocation, true)?;
     validate_probe_response(response, expected_binary)
+}
+
+fn probe_path(destination: &str) -> Result<ProbeResult> {
+    first_path_probe(PATH_PROBE_NAMES, |name| {
+        let mut command = ssh_command(destination, true);
+        super::command::append_path_command(
+            &mut command,
+            name,
+            &["remote-client-info", "--json"],
+        )?;
+        let response = read_probe(destination, command)?;
+        validate_probe_response(response, None)
+    })
+}
+
+fn first_path_probe(
+    candidates: &[&str],
+    mut probe: impl FnMut(&str) -> Result<ProbeResult>,
+) -> Result<ProbeResult> {
+    let mut first_error = None;
+    for name in candidates {
+        match probe(name) {
+            Ok(probe) => return Ok(probe),
+            Err(error) if error.is::<TransportError>() => return Err(error),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    Err(first_error.unwrap_or_else(|| anyhow!("no remote PATH probe candidates")))
 }
 
 fn validate_probe_response(
@@ -376,6 +415,10 @@ exit 127"#.replace("__VERSION__", env!("CARGO_PKG_VERSION"))
 fn probe(destination: &str, binary: &str, batch: bool) -> Result<ProbeResponse> {
     let mut command = ssh_command(destination, batch);
     super::command::append(&mut command, binary, &["remote-client-info", "--json"])?;
+    read_probe(destination, command)
+}
+
+fn read_probe(destination: &str, command: Command) -> Result<ProbeResponse> {
     let output = run_bounded(command, PROBE_TIMEOUT)?;
     if let Some(error) = transport_failure(destination, &output) {
         return Err(error);
@@ -973,6 +1016,65 @@ mod tests {
         let script = posix_discovery_script();
         assert!(!script.contains("__"));
         assert!(script.contains(SYSTEM_LOCATIONS));
+    }
+
+    #[test]
+    fn path_probe_names_include_windows_and_posix_executables() {
+        assert!(PATH_PROBE_NAMES.contains(&"luvus"));
+        for name in ["luvus.exe", "luvus.cmd", "luvus.bat", "luvus.com"] {
+            assert!(PATH_PROBE_NAMES.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn first_path_probe_falls_back_after_a_missing_name() {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let probe = first_path_probe(&["luvus", "luvus.exe", "luvus.cmd"], |name| {
+            tried.borrow_mut().push(name.to_string());
+            if name == "luvus.exe" {
+                validate_probe_response(compatible_response("0.14.4"), None)
+            } else {
+                Err(anyhow!("not found"))
+            }
+        })
+        .unwrap();
+        assert_eq!(probe.remote_binary, "/home/dev/.local/bin/luvus");
+        assert_eq!(*tried.borrow(), vec!["luvus", "luvus.exe"]);
+    }
+
+    #[test]
+    fn first_path_probe_stops_on_transport_failures() {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let error = first_path_probe(&["luvus", "luvus.exe"], |name| {
+            tried.borrow_mut().push(name.to_string());
+            Err(TransportError("SSH connection refused".into()).into())
+        })
+        .unwrap_err();
+        assert!(error.is::<TransportError>());
+        assert_eq!(*tried.borrow(), vec!["luvus"]);
+    }
+
+    #[test]
+    fn path_probe_command_names_stay_shell_safe() {
+        for name in PATH_PROBE_NAMES {
+            let mut command = Command::new("ssh");
+            super::super::command::append_path_command(
+                &mut command,
+                name,
+                &["remote-client-info", "--json"],
+            )
+            .unwrap();
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args.first().copied(), Some(*name));
+            assert_eq!(args.last().copied(), Some("--json"));
+        }
+        for bad in ["", "C:\\luvus.exe", "luvus;rm", "luvus here", "luvus's"] {
+            let mut command = Command::new("ssh");
+            assert!(
+                super::super::command::append_path_command(&mut command, bad, &[]).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

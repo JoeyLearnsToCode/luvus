@@ -4,6 +4,29 @@ use std::process::Command;
 
 pub(crate) fn append(command: &mut Command, binary: &str, args: &[&str]) -> anyhow::Result<()> {
     super::catalog::validate_remote_binary(binary)?;
+    append_checked(command, binary, args)
+}
+
+/// Append a fixed bare command name that the remote shell resolves through
+/// `PATH`, such as `luvus` or `luvus.exe`. The name must stay one shell-safe
+/// word: no directory separator, whitespace, quote, or shell syntax.
+pub(crate) fn append_path_command(
+    command: &mut Command,
+    name: &str,
+    args: &[&str],
+) -> anyhow::Result<()> {
+    let mut bytes = name.bytes();
+    if !bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || b"._-+".contains(&byte))
+    {
+        anyhow::bail!("invalid remote machine command name");
+    }
+    append_checked(command, name, args)
+}
+
+fn append_checked(command: &mut Command, binary: &str, args: &[&str]) -> anyhow::Result<()> {
     if args.iter().any(|arg| {
         arg.is_empty()
             || !arg

@@ -1064,9 +1064,12 @@ mod tests {
                 &["remote-client-info", "--json"],
             )
             .unwrap();
-            let args: Vec<_> = command.get_args().collect();
-            assert_eq!(args.first().copied(), Some(*name));
-            assert_eq!(args.last().copied(), Some("--json"));
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args.first().map(String::as_str), Some(*name));
+            assert_eq!(args.last().map(String::as_str), Some("--json"));
         }
         for bad in ["", "C:\\luvus.exe", "luvus;rm", "luvus here", "luvus's"] {
             let mut command = Command::new("ssh");

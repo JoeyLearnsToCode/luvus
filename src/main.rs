@@ -815,15 +815,17 @@ pub(crate) fn remote_attach_profile(
     binary: &str,
     session_name: Option<&str>,
 ) -> Result<()> {
-    let mut command = machine::ssh_command(destination, true);
-    let mut remote_args = Vec::new();
-    if let Some(name) = session_name {
-        session::validate_name(name).map_err(anyhow::Error::msg)?;
-        remote_args.extend(["--session", name]);
-    }
-    remote_args.push("remote-client-bridge");
-    machine::command::append(&mut command, binary, &remote_args)?;
-    let (result, _) = remote_attach_attempt(command);
+    let (result, _) = remote_attach_attempt(|handoff| {
+        let mut command = machine::ssh_command(destination, true);
+        let mut remote_args = Vec::new();
+        if let Some(name) = handoff.or(session_name) {
+            session::validate_name(name).map_err(anyhow::Error::msg)?;
+            remote_args.extend(["--session", name]);
+        }
+        remote_args.push("remote-client-bridge");
+        machine::command::append(&mut command, binary, &remote_args)?;
+        Ok(command)
+    });
     result
 }
 
@@ -843,14 +845,14 @@ fn attach_cmd(args: &[String]) -> Result<()> {
 /// socket through plain ssh and attach to it locally. No port-forwarding, no
 /// `~/.ssh/config` edits — keepalive options are passed on argv only.
 fn remote_attach(args: &[String]) -> Result<()> {
-    let (result, status) = remote_attach_attempt(remote_ssh_command(args)?);
+    let (result, status) = remote_attach_attempt(|handoff| remote_ssh_command(args, handoff));
     if result
         .as_ref()
         .is_err_and(ipc::client::is_handshake_io_error)
         && status.as_ref().and_then(std::process::ExitStatus::code) == Some(127)
     {
         let (fallback_result, fallback_status) =
-            remote_attach_attempt(remote_fallback_ssh_command(args)?);
+            remote_attach_attempt(|handoff| remote_fallback_ssh_command(args, handoff));
         if fallback_result
             .as_ref()
             .is_err_and(ipc::client::is_handshake_io_error)
@@ -877,27 +879,50 @@ fn remote_attach(args: &[String]) -> Result<()> {
     result
 }
 
-fn remote_attach_attempt(mut cmd: Command) -> (Result<()>, Option<std::process::ExitStatus>) {
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()); // stderr inherited so ssh can prompt for auth
-    platform::no_window(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| anyhow!("failed to launch ssh: {e}"));
-    let Ok(ref mut child) = child else {
-        return (child.map(|_| ()), None);
+/// Attach over one SSH bridge, then rebuild it in-process for every named
+/// session switch. `launch` builds the bridge command: `None` for the initial
+/// attach, `Some(name)` for a handoff. The sole TUI input reader and terminal
+/// survive; only the bridge child is replaced, so a switch cannot detach.
+fn remote_attach_attempt<F>(launch: F) -> (Result<()>, Option<std::process::ExitStatus>)
+where
+    F: Fn(Option<&str>) -> Result<Command> + Copy,
+{
+    fn spawn_bridge<F: Fn(Option<&str>) -> Result<Command>>(
+        launch: F,
+        handoff: Option<&str>,
+    ) -> Result<(
+        std::process::Child,
+        Box<dyn ipc::client::ClientRead>,
+        Box<dyn io::Write + Send>,
+    )> {
+        let mut cmd = launch(handoff)?;
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()); // stderr inherited so ssh can prompt for auth
+        platform::no_window(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| anyhow!("failed to launch ssh: {e}"))?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow!("no ssh stdout"));
+        };
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow!("no ssh stdin"));
+        };
+        Ok((child, Box::new(stdout), Box::new(stdin)))
+    }
+
+    let (mut active, reader, writer) = match spawn_bridge(launch, None) {
+        Ok(active) => active,
+        Err(error) => return (Err(error), None),
     };
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let status = child.wait().ok();
-        return (Err(anyhow!("no ssh stdout")), status);
-    };
-    let Some(stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let status = child.wait().ok();
-        return (Err(anyhow!("no ssh stdin")), status);
-    };
-    let result = ipc::client::attach(stdout, stdin);
-    let status = wait_for_remote_child(child);
+    let result = ipc::client::attach(reader, writer, |name| {
+        let (next, reader, writer) = spawn_bridge(launch, Some(name))?;
+        let mut previous = std::mem::replace(&mut active, next);
+        let _ = wait_for_remote_child(&mut previous);
+        Ok((reader, writer))
+    });
+    let status = wait_for_remote_child(&mut active);
     (result, status)
 }
 
@@ -917,8 +942,9 @@ fn wait_for_remote_child(child: &mut std::process::Child) -> Option<std::process
 }
 
 /// Build the remote bridge command separately so session propagation stays
-/// testable without opening an SSH connection.
-fn remote_ssh_command(args: &[String]) -> Result<Command> {
+/// testable without opening an SSH connection. `session` overrides the
+/// selector for an in-process named session handoff.
+fn remote_ssh_command(args: &[String], session: Option<&str>) -> Result<Command> {
     let host = args
         .get(2)
         .ok_or_else(|| anyhow!("usage: luvus --remote <host> [ssh args]"))?;
@@ -933,19 +959,31 @@ fn remote_ssh_command(args: &[String]) -> Result<Command> {
         cmd.arg(extra);
     }
     cmd.arg(host).arg("luvus");
-    if let Some(name) = session::active_name() {
+    if let Some(name) = remote_bridge_session(session) {
+        session::validate_name(&name).map_err(anyhow::Error::msg)?;
         cmd.arg("--session").arg(name);
-    } else if session::explicit_session_requested() {
-        cmd.arg("--session").arg(session::DEFAULT_SESSION_NAME);
     }
     cmd.arg("remote-client-bridge").stderr(Stdio::inherit());
     Ok(cmd)
 }
 
+/// Resolve the bridge's named session: a handoff overrides the process
+/// selector, and an explicit default session is still forwarded so the remote
+/// bridge prepares the exact namespace the local client selected.
+fn remote_bridge_session(session: Option<&str>) -> Option<String> {
+    match session {
+        Some(name) => Some(name.to_string()),
+        None => session::active_name().or_else(|| {
+            session::explicit_session_requested()
+                .then(|| session::DEFAULT_SESSION_NAME.to_string())
+        }),
+    }
+}
+
 /// Retry path for POSIX remote hosts whose non-interactive SSH PATH omits the
 /// per-user directory selected by the official installer. The ordinary bare
 /// command is always attempted first, preserving existing Windows SSH behavior.
-fn remote_fallback_ssh_command(args: &[String]) -> Result<Command> {
+fn remote_fallback_ssh_command(args: &[String], session: Option<&str>) -> Result<Command> {
     let host = args
         .get(2)
         .ok_or_else(|| anyhow!("usage: luvus --remote <host> [ssh args]"))?;
@@ -960,12 +998,9 @@ fn remote_fallback_ssh_command(args: &[String]) -> Result<Command> {
     }
 
     let mut bridge_args = Vec::new();
-    let name;
-    if let Some(active) = session::active_name() {
-        name = active;
-        bridge_args.extend(["--session", name.as_str()]);
-    } else if session::explicit_session_requested() {
-        bridge_args.extend(["--session", session::DEFAULT_SESSION_NAME]);
+    let name = remote_bridge_session(session);
+    if let Some(name) = name.as_deref() {
+        bridge_args.extend(["--session", name]);
     }
     bridge_args.push("remote-client-bridge");
     // The remote login shell need not be POSIX, so the search runs under `sh`.
@@ -2144,7 +2179,7 @@ mod tests {
         ]
         .map(String::from);
         let args = crate::session::configure_from_args(&raw).unwrap();
-        let command = remote_ssh_command(&args).unwrap();
+        let command = remote_ssh_command(&args, None).unwrap();
         let actual: Vec<String> = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -2182,7 +2217,7 @@ mod tests {
         ]
         .map(String::from);
         let args = crate::session::configure_from_args(&raw).unwrap();
-        let command = remote_fallback_ssh_command(&args).unwrap();
+        let command = remote_fallback_ssh_command(&args, None).unwrap();
         let actual: Vec<String> = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -2211,6 +2246,58 @@ mod tests {
         assert!(line.contains("exit 127"));
         assert!(
             line.ends_with("' '--session' 'api' 'remote-client-bridge'"),
+            "{line}"
+        );
+    }
+
+    /// A switch emitted by the remote app rebuilds the SSH bridge for the
+    /// destination named session, and keeps every other SSH argument.
+    #[test]
+    fn remote_bridge_handoff_rebuilds_only_the_named_session() {
+        let _env = crate::persist::test_env("named-session-remote-handoff");
+        let raw = [
+            "luvus",
+            "--session",
+            "api",
+            "--remote",
+            "devbox",
+            "-p",
+            "2222",
+        ]
+        .map(String::from);
+        let args = crate::session::configure_from_args(&raw).unwrap();
+        let command = remote_ssh_command(&args, Some("work")).unwrap();
+        let actual: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                "-T",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-p",
+                "2222",
+                "devbox",
+                "luvus",
+                "--session",
+                "work",
+                "remote-client-bridge",
+            ]
+        );
+
+        let fallback = remote_fallback_ssh_command(&args, Some("work")).unwrap();
+        let line = fallback
+            .get_args()
+            .nth(8)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            line.ends_with("' '--session' 'work' 'remote-client-bridge'"),
             "{line}"
         );
     }

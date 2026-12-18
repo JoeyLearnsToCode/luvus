@@ -153,13 +153,17 @@ pub fn run(sock: &Path) -> Result<()> {
 }
 
 /// Attach a thin client over a reader/writer carrying the binary frame
-/// protocol. The local path passes the two halves of a `Conn`; remote attach
-/// (docs/18 RA) passes an `ssh` child's stdout/stdin — the protocol is the same.
-/// Unix readers expose their descriptor so clipboard completion can wake reads.
-pub fn attach<R, W>(reader: R, writer: W) -> Result<()>
+/// protocol. Remote attach (docs/18 RA) passes an `ssh` child's stdout/stdin.
+/// `handoff` rebuilds that bridge for another named session; the terminal and
+/// the sole input reader survive the switch. Unix readers expose their
+/// descriptor so clipboard completion can wake reads.
+pub fn attach<F>(
+    reader: Box<dyn ClientRead>,
+    writer: Box<dyn Write + Send>,
+    handoff: F,
+) -> Result<()>
 where
-    R: ClientRead + 'static,
-    W: Write + Send + 'static,
+    F: FnMut(&str) -> Result<(Box<dyn ClientRead>, Box<dyn Write + Send>)>,
 {
     let _logging = crate::logging::init(crate::logging::Role::Client);
     crate::logging::event(
@@ -167,23 +171,28 @@ where
         &[crate::logging::Field::Role(crate::logging::Role::Client)],
     );
     crate::logging::event(crate::logging::EventKind::ClientConnect, &[]);
-    attach_inner(reader, writer, false)
+    attach_inner(reader, writer, handoff)
 }
 
-fn attach_inner<R, W>(reader: R, writer: W, local: bool) -> Result<()>
+fn attach_inner<F>(
+    reader: Box<dyn ClientRead>,
+    writer: Box<dyn Write + Send>,
+    mut handoff: F,
+) -> Result<()>
 where
-    R: ClientRead + 'static,
-    W: Write + Send + 'static,
+    F: FnMut(&str) -> Result<(Box<dyn ClientRead>, Box<dyn Write + Send>)>,
 {
     let mut terminal = ratatui::init();
     crate::install_tui_panic_hook();
     let mut input = ClientInput::default();
     let mut selected = crate::session::display_name();
     let mut host_cursor = AppliedHostCursor::default();
-    let allow_local_file_links = local && host_terminal_shares_local_filesystem();
+    // This direct-attach path is remote only; its terminal shares no local
+    // filesystem with the server hosting the panes.
+    let allow_local_file_links = false;
     let result = (|| {
-        let mut reader: Box<dyn ClientRead> = Box::new(reader);
-        let mut writer: Box<dyn Write + Send> = Box::new(writer);
+        let mut reader = reader;
+        let mut writer = writer;
         loop {
             let exit = run_inner(
                 reader,
@@ -196,17 +205,20 @@ where
             )?;
             input.route.replace(None);
             match exit {
-                ClientExit::SwitchSession(name) if local => {
+                ClientExit::SwitchSession(name) => {
                     let name =
                         crate::session::parse_target_name(&name).map_err(anyhow::Error::msg)?;
-                    let sock = crate::session::client_socket_path_for(name.as_deref());
+                    let label = name
+                        .clone()
+                        .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_string());
                     // The selector prepares the target server before emitting
-                    // SwitchSession. Never resolve through an inherited pane socket.
-                    let stream =
-                        transport::connect_timeout(&sock, std::time::Duration::from_secs(5))?;
-                    selected = name.unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.into());
-                    reader = Box::new(stream.clone());
-                    writer = Box::new(stream);
+                    // SwitchSession. Rebuild only the destination bridge; never
+                    // inherit a pane socket or route input to the old session.
+                    let (next_reader, next_writer) = handoff(&label)?;
+                    crate::session::set_selected_name(name.as_deref());
+                    selected = label;
+                    reader = next_reader;
+                    writer = next_writer;
                 }
                 exit => break Ok::<_, anyhow::Error>(exit),
             }
@@ -240,7 +252,9 @@ where
             crate::cli::print_status_card("Luvus session", &rows);
             Ok(())
         }
-        ClientExit::SwitchSession(name) => switch_session_process(&name),
+        ClientExit::SwitchSession(_) => {
+            unreachable!("session switches reconnect in-process")
+        }
     }
 }
 
@@ -549,19 +563,10 @@ where
                 }
             }
             Ok(ServerMessage::SwitchSession { name }) => {
-                // The server retains the source for transactional clients.
-                // This legacy direct-attach path explicitly releases it before
-                // handing off to another client process.
-                let retired = input
-                    .route
-                    .writer
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .active
-                    .take();
-                if let Some(mut writer) = retired {
-                    let _ = protocol::write_message(&mut writer, &ClientMessage::Detach);
-                }
+                // The app prepared the destination server before emitting
+                // SwitchSession. Retire the source writer and let the attach
+                // loop rebuild the bridge in-process; the terminal and the
+                // sole input reader survive, so the switch cannot detach.
                 break ClientExit::SwitchSession(name);
             }
             Ok(ServerMessage::Detach) => break ClientExit::Detached,
@@ -877,60 +882,6 @@ impl InputRoute {
         }
         true
     }
-}
-
-/// Hand this thin client process to the same launch mode targeting another
-/// logical session. Unix replaces the process. Windows starts the successor
-/// and immediately lets this process exit, so the old terminal-input thread is
-/// never left reading alongside the new client. Local launches and `--remote`
-/// retain their existing arguments and SSH options.
-pub(super) fn switch_session_process(name: &str) -> Result<()> {
-    crate::session::validate_name(name).map_err(anyhow::Error::msg)?;
-    let mut command = switched_process_command(&std::env::args().collect::<Vec<_>>(), name)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        Err(command.exec().into())
-    }
-    #[cfg(not(unix))]
-    {
-        command.spawn()?;
-        Ok(())
-    }
-}
-
-/// Build the successor command without pane-local environment markers. The
-/// successor is a client of the destination server, not a pane child; inherited
-/// markers would trigger the nested-client guard and hide its console window on
-/// Windows.
-fn switched_process_command(raw: &[String], name: &str) -> Result<std::process::Command> {
-    let args = switched_args(raw, name);
-    let mut command = std::process::Command::new(std::env::current_exe()?);
-    command
-        .args(args)
-        .env_remove("LUVUS_SOCKET_PATH")
-        .env_remove("LUVUS_ENV");
-    Ok(command)
-}
-
-fn switched_args(raw: &[String], name: &str) -> Vec<String> {
-    let mut out = vec!["--session".to_string(), name.to_string()];
-    let mut index = 1;
-    while index < raw.len() {
-        if raw[index] == "--session" {
-            index = (index + 2).min(raw.len());
-            continue;
-        }
-        if raw[index].starts_with("--session=") {
-            index += 1;
-            continue;
-        }
-        // Only replace an initial global selector. Later flags belong to the
-        // command itself, for example `pane report --session <native-id>`.
-        out.extend_from_slice(&raw[index..]);
-        break;
-    }
-    out
 }
 
 fn input_loop(
@@ -2715,64 +2666,6 @@ mod render_tests {
             event_message_with_image(Event::Key(key), || None),
             Some(ClientMessage::Key(fallback)) if fallback == key
         ));
-    }
-
-    #[test]
-    fn session_handoff_clears_pane_local_environment() {
-        let command = switched_process_command(&["luvus".to_string()], "new").unwrap();
-        let removed: Vec<_> = command
-            .get_envs()
-            .filter(|(key, value)| value.is_none())
-            .map(|(key, _)| key.to_string_lossy().into_owned())
-            .collect();
-        assert!(removed.contains(&"LUVUS_SOCKET_PATH".to_string()));
-        assert!(removed.contains(&"LUVUS_ENV".to_string()));
-        let args: Vec<_> = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(args, ["--session", "new"]);
-    }
-
-    #[test]
-    fn session_handoff_replaces_only_the_session_selector() {
-        let raw = vec![
-            "luvus".to_string(),
-            "--session".to_string(),
-            "old".to_string(),
-            "--remote".to_string(),
-            "host".to_string(),
-            "-p".to_string(),
-            "2222".to_string(),
-        ];
-        assert_eq!(
-            switched_args(&raw, "new"),
-            ["--session", "new", "--remote", "host", "-p", "2222"]
-        );
-    }
-
-    #[test]
-    fn session_handoff_preserves_subcommand_session_flags() {
-        let raw = vec![
-            "luvus".to_string(),
-            "--session".to_string(),
-            "old".to_string(),
-            "pane".to_string(),
-            "report".to_string(),
-            "--session".to_string(),
-            "native-rollout".to_string(),
-        ];
-        assert_eq!(
-            switched_args(&raw, "new"),
-            [
-                "--session",
-                "new",
-                "pane",
-                "report",
-                "--session",
-                "native-rollout"
-            ]
-        );
     }
 
     #[test]

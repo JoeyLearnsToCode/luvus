@@ -61,6 +61,7 @@ fn comparator_matches(cmp: &Comparator, ver: &Version) -> bool {
         Op::LessEq => matches_exact(cmp, ver) || matches_less(cmp, ver),
         Op::Tilde => matches_tilde(cmp, ver),
         Op::Caret => matches_caret(cmp, ver),
+        _ => false,
     }
 }
 

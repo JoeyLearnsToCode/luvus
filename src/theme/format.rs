@@ -316,7 +316,7 @@ impl ThemeFile {
                 .context("requires_luvus must be a valid semver requirement")?;
             let running = Version::parse(env!("CARGO_PKG_VERSION"))
                 .map_err(|error| anyhow!("invalid Luvus package version: {error}"))?;
-            if !requirement.matches(&running) {
+            if !crate::version::requirement_matches(&requirement, &running) {
                 bail!(
                     "theme requires Luvus {}, but this is Luvus {}",
                     self.requires_luvus,

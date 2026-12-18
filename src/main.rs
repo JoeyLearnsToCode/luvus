@@ -40,6 +40,7 @@ mod theme;
 mod uhp;
 mod ui;
 mod update;
+mod version;
 mod web;
 mod worktree;
 

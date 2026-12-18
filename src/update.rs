@@ -648,8 +648,7 @@ fn parse_version(body: &str) -> Option<String> {
 /// True when `latest` is a strictly higher semantic version than `current`.
 /// Both accept an optional leading `v`; prerelease ordering follows semver.
 pub fn is_newer(latest: &str, current: &str) -> bool {
-    let parse = |version: &str| semver::Version::parse(version.trim().trim_start_matches('v')).ok();
-    matches!((parse(latest), parse(current)), (Some(latest), Some(current)) if latest > current)
+    crate::version::is_newer(latest, current)
 }
 
 /// Fetch a URL with `curl`, then `wget` — whichever is installed. `None` on any

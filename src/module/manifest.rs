@@ -603,22 +603,9 @@ pub fn current_platform() -> &'static str {
     }
 }
 
-/// `a > b` comparing dotted numeric versions (missing components = 0).
+/// `a > b` with full version ordering, including any prerelease identifiers.
 fn version_gt(a: &str, b: &str) -> bool {
-    let parse = |v: &str| -> Vec<u64> {
-        v.split('.')
-            .map(|p| p.trim().parse::<u64>().unwrap_or(0))
-            .collect()
-    };
-    let (va, vb) = (parse(a), parse(b));
-    for i in 0..va.len().max(vb.len()) {
-        let x = va.get(i).copied().unwrap_or(0);
-        let y = vb.get(i).copied().unwrap_or(0);
-        if x != y {
-            return x > y;
-        }
-    }
-    false
+    crate::version::is_newer(a, b)
 }
 
 #[cfg(test)]

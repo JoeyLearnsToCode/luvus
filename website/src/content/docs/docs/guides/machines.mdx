@@ -228,7 +228,8 @@ An incompatible target is reported rather than automatically restarted.
 ## Installation and compatibility details
 
 For an enabled profile, Luvus first looks for a capability-compatible remote
-binary. Package versions may differ when the native display protocol and saved
+binary on the remote `PATH`, resolving `luvus` plus Windows executable
+extensions and wrappers (`luvus.exe`, `.cmd`, `.bat`, `.com`). Package versions may differ when the native display protocol and saved
 machine endpoint capability match. If none is available, interactive CLI setup asks for installation
 permission with No as the default. Non-interactive setup requires `--install`.
 Use `--install` only after deciding to permit a user-local installation

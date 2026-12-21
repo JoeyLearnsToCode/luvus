@@ -100,7 +100,7 @@ panes / agents:
   pane processes [<id>]      list cached executable identities without exposing arguments
   pane name <name>           name a pane so you can mention it (--pane <id>; --clear)
   pane close [<id>]          close a pane
-  pane cwd [<path>]          update a pane's cached working directory (default: current directory)
+  pane cwd [<path>]          update a pane's cached working directory (default: current directory); --print shows it, --clear drops it
   agent list                 list every agent across all workspaces/tabs
   agent start <name> --kind <k> [--pane <id> | --anchor <id>] [--auto|--right|--down] [--timeout <s>] [-- <args>]
                              spawn beside an anchor or reuse a pane, wait until ready, name it
@@ -349,8 +349,11 @@ caller's current directory, and relative paths resolve against it. The path is
 normalized lexically and sent as an absolute path, because the server runs in a
 different process. `git open` without a `<workspace>` index always opens the git
 tab in the active workspace; `--path <path>` then selects the nearest enclosing
-git repository. `pane cwd` only updates a pane's cached working directory,
-which feeds later `tab new` and `pane split` starting directories.
+git repository. `pane cwd` updates a pane's cached working directory and pins
+it against later cwd scans; `pane cwd --print` writes the cached path as a bare
+line, and `pane cwd --clear` drops the pin so the next scan restores the live
+directory. The explicit value and its pin belong to one pane: a new tab or pane
+starts from the workspace root instead, and `--print` works with no `<path>`.
 
 `luvus uhp capabilities` on the owner endpoint reports supported methods. The same RPC through paired `luvus uhp access` adds `access.mode`, `access.allowed_methods`, and gateway connection/request limits; use that effective set for permission-aware clients.
 

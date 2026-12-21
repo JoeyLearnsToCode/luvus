@@ -3091,6 +3091,9 @@ pub struct App {
     /// Consecutive descendant-git cwd hits per pane. Rehome waits until the
     /// same git root appears twice so a short-lived helper cannot steal the tab.
     cwd_git_hits: HashMap<PaneId, (PathBuf, u8)>,
+    /// Panes whose cached cwd was set explicitly. Cwd scans leave these alone,
+    /// and neither the value nor the mark carries over to a new pane or tab.
+    cwd_overrides: HashSet<PaneId>,
     /// Resumable agent sessions discovered on disk (for the AGENTS sidebar).
     pub resumable: Vec<crate::agent::SessionInfo>,
     /// Module-provided AGENTS sidebar titles for live panes. OSC still wins.
@@ -3779,6 +3782,7 @@ impl App {
             last_cwd_at: Instant::now(),
             cwd_scan_inflight: false,
             cwd_git_hits: HashMap::new(),
+            cwd_overrides: HashSet::new(),
             resumable: Vec::new(),
             agent_title_panes: HashMap::new(),
             agent_title_sessions: HashMap::new(),
@@ -4564,6 +4568,7 @@ impl App {
             last_cwd_at: Instant::now(),
             cwd_scan_inflight: false,
             cwd_git_hits: HashMap::new(),
+            cwd_overrides: HashSet::new(),
             resumable: Vec::new(),
             agent_title_panes: HashMap::new(),
             agent_title_sessions: HashMap::new(),
@@ -5962,7 +5967,11 @@ impl App {
         let root = self.workspaces[workspace].cwd.clone();
         let ordered = if let Some(cwd) = cwd {
             vec![cwd, root, home.clone()]
-        } else if self.config.layout.new_pane_to_workspace_root {
+        } else if self.config.layout.new_pane_to_workspace_root
+            || self.cwd_overrides.contains(&pane)
+        {
+            // An explicit cached cwd belongs to that one pane: neither its
+            // value nor the override mark carries over to a new pane or tab.
             vec![root, home.clone()]
         } else {
             let pane_cwd = self
@@ -10556,6 +10565,7 @@ impl App {
         };
         self.emit_backend_terminal_event(id, "terminal.closed", detail);
         self.pending_pty_exits.remove(&id);
+        self.cwd_overrides.remove(&id);
         self.runtime_cwd_dirty_panes.remove(&id);
         self.backend_terminal_index.retain(|_, pane| *pane != id);
         self.backend_labels.remove(&id);

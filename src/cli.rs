@@ -156,7 +156,7 @@ panes / agents:
   pane processes [<id>]      list cached executable identities without exposing arguments
   pane name <name>           name a pane so you can mention it (--pane <id>; --clear)
   pane close [<id>]          close a pane
-  pane cwd [<path>]          update a pane's cached working directory (default: current directory)
+  pane cwd [<path>]          update a pane's cached working directory (default: current directory); --print shows it, --clear drops it
   agent list                 list every agent across all workspaces/tabs
   agent start <name> --kind <k> [--pane <id> | --anchor <id>] [--auto|--right|--down] [--timeout <s>] [-- <args>]
                              spawn beside an anchor or reuse a pane, wait until ready, name it
@@ -542,6 +542,15 @@ fn run_inner(args: &[String]) -> Result<i32> {
         && args.get(2).map(String::as_str) == Some("start")
     {
         return agent_start_cmd(args);
+    }
+    if args.get(1).map(String::as_str) == Some("pane")
+        && args.get(2).map(String::as_str) == Some("cwd")
+    {
+        // Validate operands once; --print prints the bare cwd and exits.
+        let (print, _, _, pane) = pane_cwd_args(&args[3.min(args.len())..])?;
+        if print {
+            return pane_cwd_print(pane);
+        }
     }
     let (method, params) = parse(args)?;
     let path = crate::persist::cli_socket_path();
@@ -2710,6 +2719,57 @@ fn register_directly(installed: &crate::module::install::Installed) -> Result<()
     Ok(())
 }
 
+/// Parse `pane cwd` operands once, shared by `run_inner` and `parse`.
+/// `(print, clear, path, pane)`: a leading numeric arg is the pane id.
+fn pane_cwd_args(rest: &[String]) -> Result<(bool, bool, Option<String>, Option<String>)> {
+    let mut print = false;
+    let mut clear = false;
+    let mut path: Option<String> = None;
+    let mut pane: Option<String> = None;
+    let mut first = true;
+    for arg in rest {
+        match arg.as_str() {
+            "--print" => print = true,
+            "--clear" => clear = true,
+            _ if arg.starts_with("--") => {
+                return Err(anyhow!("usage: luvus pane cwd [<path>] [--print|--clear]"));
+            }
+            _ if first && arg.parse::<u32>().is_ok() && pane.is_none() => {
+                pane = Some(arg.clone());
+            }
+            _ if path.is_none() => path = Some(arg.clone()),
+            _ => return Err(anyhow!("usage: luvus pane cwd [<path>] [--print|--clear]")),
+        }
+        first = false;
+    }
+    if (print as u8) + (clear as u8) + (path.is_some() as u8) > 1 {
+        return Err(anyhow!("usage: luvus pane cwd [<path>] [--print|--clear]"));
+    }
+    // Match `with_pane`: a command run inside a pane targets that pane.
+    let pane = pane.or_else(|| std::env::var("LUVUS_PANE_ID").ok());
+    Ok((print, clear, path, pane))
+}
+
+/// Print the cached `pane.cwd` as a bare path, for `cd "$(luvus pane cwd --print)"`.
+fn pane_cwd_print(pane: Option<String>) -> Result<i32> {
+    let response = match pane {
+        Some(id) => send_request("pane.get", json!({ "pane": id }))?,
+        None => send_request("pane.current", json!({}))?,
+    };
+    if let Some(error) = response.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("pane cwd request failed");
+        return Err(anyhow!(message.to_string()));
+    }
+    let cwd = response["result"]["cwd"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing pane.cwd in response"))?;
+    println!("{cwd}");
+    Ok(0)
+}
+
 /// Map argv to a `(method, params)` pair.
 fn parse(args: &[String]) -> Result<(String, Value)> {
     let noun = args.get(1).map(String::as_str).unwrap_or("");
@@ -3673,13 +3733,29 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
             ("pane.report_event".into(), with_pane(obj))
         }
         ("pane", "cwd") => {
+            let (print, clear, path, pane) = pane_cwd_args(rest)?;
             let mut obj = serde_json::Map::new();
-            // A leading numeric arg targets a pane; the path follows it.
-            obj.insert(
-                "cwd".to_string(),
-                json!(cli_path(tail().first().map(String::as_str), "path")?),
-            );
-            ("pane.set_cwd".into(), with_pane(obj))
+            if let Some(id) = pane {
+                obj.insert("pane".to_string(), json!(id));
+            }
+            if print {
+                // run_inner prints the bare cwd first; this read-only fallback
+                // keeps parse total for its direct callers and parser tests.
+                return if obj.contains_key("pane") {
+                    Ok(("pane.get".into(), Value::Object(obj)))
+                } else {
+                    Ok(("pane.current".into(), json!({})))
+                };
+            }
+            if clear {
+                obj.insert("clear".to_string(), json!(true));
+            } else {
+                obj.insert(
+                    "cwd".to_string(),
+                    json!(cli_path(path.as_deref(), "path")?),
+                );
+            }
+            ("pane.set_cwd".into(), Value::Object(obj))
         }
         ("pane", "" | "list") => match rest {
             [] => ("pane.list".into(), json!({"all_tabs": true})),
@@ -6608,6 +6684,25 @@ mod tests {
             p.get("cwd").and_then(|v| v.as_str()),
             Some(cwd.join("nested").to_str().unwrap())
         );
+    }
+
+    #[test]
+    fn maps_pane_cwd_print_and_clear() {
+        let (m, p) = parse(&argv("luvus pane cwd --print")).unwrap();
+        assert_eq!(m, "pane.current");
+        assert!(p.as_object().is_some_and(|o| o.is_empty()));
+        let (m, p) = parse(&argv("luvus pane cwd 7 --print")).unwrap();
+        assert_eq!(m, "pane.get");
+        assert_eq!(p.get("pane").and_then(|v| v.as_str()), Some("7"));
+        let (m, p) = parse(&argv("luvus pane cwd 7 --clear")).unwrap();
+        assert_eq!(m, "pane.set_cwd");
+        assert_eq!(p.get("pane").and_then(|v| v.as_str()), Some("7"));
+        assert_eq!(p.get("clear").and_then(|v| v.as_bool()), Some(true));
+        assert!(p.get("cwd").is_none());
+        assert!(parse(&argv("luvus pane cwd --print --clear")).is_err());
+        assert!(parse(&argv("luvus pane cwd --print nested")).is_err());
+        assert!(parse(&argv("luvus pane cwd --clear nested")).is_err());
+        assert!(parse(&argv("luvus pane cwd 7 nested extra")).is_err());
     }
 
     #[test]

@@ -111,8 +111,14 @@ impl App {
         // consecutive evidence rather than treating absence as evidence loss.
         self.cwd_git_hits
             .retain(|id, _| self.panes.contains_key(id));
+        self.cwd_overrides.retain(|id| self.panes.contains_key(id));
         let mut changed = false;
         for (id, evidence) in panes {
+            // An explicit cached cwd is pinned to this one pane; scans must
+            // not restore the PTY child's live directory over it.
+            if self.cwd_overrides.contains(&id) {
+                continue;
+            }
             let Some(chosen) = self.choose_pane_cwd(id, &evidence) else {
                 continue;
             };

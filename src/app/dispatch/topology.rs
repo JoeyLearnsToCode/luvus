@@ -203,19 +203,38 @@ impl App {
     }
 
     /// Overwrite one pane's cached working directory without touching its PTY,
-    /// workspace, or tab. Explicit `<path>` wins over the next cwd scan.
+    /// workspace, or tab. An explicit `<path>` is pinned until cleared: cwd
+    /// scans leave it alone. `clear` drops the pin and lets the next scan
+    /// restore the pane's live cwd.
     pub(super) fn api_pane_set_cwd(&mut self, method: &str, p: &Value) -> DispatchResult {
         let _ = (method, p);
         {
-            reject_api_fields(p, &["pane", "cwd"])?;
+            reject_api_fields(p, &["pane", "cwd", "clear"])?;
             let id = self.resolve_pane(p)?.ok_or_else(not_found)?;
-            let cwd = api_path(p, "cwd")?;
+            let clear = match p.get("clear") {
+                None => false,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => {
+                    return Err((
+                        "invalid_request".to_string(),
+                        "clear must be a boolean".to_string(),
+                    ))
+                }
+            };
+            let cwd = if clear { None } else { Some(api_path(p, "cwd")?) };
             let Some(pane) = self.panes.get_mut(&id) else {
                 return Err(not_found());
             };
-            pane.cwd = cwd;
-            self.cwd_git_hits.remove(&id);
-            self.runtime_cwd_dirty_panes.remove(&id);
+            if let Some(cwd) = cwd {
+                pane.cwd = cwd;
+                self.cwd_overrides.insert(id);
+                self.cwd_git_hits.remove(&id);
+                self.runtime_cwd_dirty_panes.remove(&id);
+            } else {
+                self.cwd_overrides.remove(&id);
+                self.cwd_git_hits.remove(&id);
+                self.runtime_cwd_dirty_panes.insert(id);
+            }
             self.session_dirty = true;
             Ok(json!({"type":"ok","pane": id.0.to_string()}))
         }

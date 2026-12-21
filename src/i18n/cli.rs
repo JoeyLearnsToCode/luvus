@@ -1631,15 +1631,15 @@ static HELP: &[Translation] = &[
         "패널을 참조할 수 있도록 이름 지정 (--pane <id>; --clear)"
     ),
     tr!(
-        "update a pane's cached working directory (default: current directory)",
-        "actualizar el directorio de trabajo en caché de un panel (por defecto: directorio actual)",
-        "atualizar o diretório de trabalho em cache de um painel (padrão: diretório atual)",
-        "mettre à jour le dossier de travail mis en cache d'un volet (par défaut : dossier actuel)",
-        "zwischengespeichertes Arbeitsverzeichnis eines Bereichs aktualisieren (Standard: aktuelles Verzeichnis)",
-        "perbarui direktori kerja yang di-cache pada panel (bawaan: direktori saat ini)",
-        "更新窗格缓存的工作目录（默认：当前目录）",
-        "ペインにキャッシュされた作業ディレクトリを更新（既定：現在のディレクトリ）",
-        "패널에 캐시된 작업 디렉터리 업데이트 (기본값: 현재 디렉터리)"
+        "update a pane's cached working directory (default: current directory); --print shows it, --clear drops it",
+        "actualizar el directorio de trabajo en caché de un panel (por defecto: directorio actual); --print lo muestra, --clear lo elimina",
+        "atualizar o diretório de trabalho em cache de um painel (padrão: diretório atual); --print o mostra, --clear o remove",
+        "mettre à jour le dossier de travail mis en cache d'un volet (par défaut : dossier actuel); --print l'affiche, --clear le supprime",
+        "zwischengespeichertes Arbeitsverzeichnis eines Bereichs aktualisieren (Standard: aktuelles Verzeichnis); --print zeigt es, --clear entfernt es",
+        "perbarui direktori kerja yang di-cache pada panel (bawaan: direktori saat ini); --print menampilkannya, --clear menghapusnya",
+        "更新窗格缓存的工作目录（默认：当前目录）；--print 显示它，--clear 清除它",
+        "ペインにキャッシュされた作業ディレクトリを更新（既定：現在のディレクトリ）；--print で表示、--clear で解除",
+        "패널에 캐시된 작업 디렉터리 업데이트 (기본값: 현재 디렉터리); --print 표시, --clear 해제"
     ),
     tr!(
         "close a pane",

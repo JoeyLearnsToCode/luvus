@@ -1509,11 +1509,58 @@ fn pane_set_cwd_only_updates_the_requested_pane_cache() {
     assert_eq!(app.pane_location(base), Some((workspace, tab)));
     assert!(app.cwd_git_hits.is_empty());
     assert!(app.runtime_cwd_dirty_panes.is_empty());
+    assert!(app.cwd_overrides.contains(&base));
     let error = app
         .dispatch("pane.set_cwd", &json!({"pane": base.0.to_string(), "cwd": "relative"}))
         .unwrap_err();
     assert_eq!(error.0, "invalid_request");
     assert_eq!(app.panes[&base].cwd, cwd);
+}
+
+#[test]
+fn pane_set_cwd_pin_survives_a_scan_and_clear_releases_it() {
+    let (_env, mut app) = app("pane-set-cwd-pin");
+    let base = app.layout().focus;
+    let cwd = crate::persist::config_dir().join("pane-set-cwd-pin-target");
+    std::fs::create_dir_all(&cwd).unwrap();
+    app.dispatch("pane.set_cwd", &json!({"pane": base.0.to_string(), "cwd": cwd}))
+        .unwrap();
+    let evidence = crate::platform::PaneCwdEvidence {
+        pid: 0,
+        owner_cwd: Some(crate::persist::config_dir()),
+        owner_git_root: None,
+        descendant_git_cwd: None,
+        descendant_git_root: None,
+    };
+    let changed = app.apply_cwd_scan(vec![(base, evidence.clone())], Vec::new());
+    assert!(!changed);
+    assert_eq!(app.panes[&base].cwd, cwd);
+    app.dispatch("pane.set_cwd", &json!({"pane": base.0.to_string(), "clear": true}))
+        .unwrap();
+    assert!(!app.cwd_overrides.contains(&base));
+    assert!(app.runtime_cwd_dirty_panes.contains(&base));
+    let changed = app.apply_cwd_scan(vec![(base, evidence)], Vec::new());
+    assert!(changed);
+    assert_eq!(app.panes[&base].cwd, crate::persist::config_dir());
+}
+
+#[test]
+fn pane_set_cwd_pin_does_not_seed_a_new_tab_or_pane() {
+    let (_env, mut app) = app("pane-set-cwd-no-inherit");
+    let base = app.layout().focus;
+    let cwd = crate::persist::config_dir().join("pane-set-cwd-no-inherit-target");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let root = app.ws().cwd.clone();
+    app.dispatch("pane.set_cwd", &json!({"pane": base.0.to_string(), "cwd": cwd}))
+        .unwrap();
+    let split = app.dispatch("pane.split", &json!({})).unwrap();
+    let new_pane = PaneId(split["pane"].as_str().unwrap().parse().unwrap());
+    assert_eq!(app.panes[&new_pane].cwd, root);
+    assert!(!app.cwd_overrides.contains(&new_pane));
+    app.dispatch("tab.new", &json!({})).unwrap();
+    let new_tab_pane = app.layout().focus;
+    assert_eq!(app.panes[&new_tab_pane].cwd, root);
+    assert!(!app.cwd_overrides.contains(&new_tab_pane));
 }
 
 #[test]

@@ -336,7 +336,7 @@ impl App {
                 }
             }
             SwitcherTarget::NewWorkspace => self.open_folder_picker(),
-            SwitcherTarget::NewTab => self.new_tab(),
+            SwitcherTarget::NewTab => self.new_tab(None),
             SwitcherTarget::Settings => self.open_settings(),
             SwitcherTarget::MissionControl => self.open_mission_control(self.active_ws),
             SwitcherTarget::Version => self.open_changelog(),
@@ -474,7 +474,7 @@ mod tests {
         let _env = crate::persist::test_env("switcher-render");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
-        app.new_tab();
+        app.new_tab(None);
         app.workspaces[0].tabs[0].name = Some("build".to_string());
         app.open_switcher();
         app.switcher_key(key('b')); // an active filter
@@ -523,8 +523,8 @@ mod tests {
         let _env = crate::persist::test_env("switcher-tabs");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
-        app.new_tab();
-        app.new_tab(); // three tabs in workspace 0
+        app.new_tab(None);
+        app.new_tab(None); // three tabs in workspace 0
         assert_eq!(app.ws().tabs.len(), 3);
         app.open_switcher();
 
@@ -612,7 +612,7 @@ mod tests {
         let second_pane = app.workspaces[1].tabs[0].layout.focus;
         let second_status = app.status.get_mut(&second_pane).unwrap();
         second_status.agent = "codex".to_string();
-        app.new_tab();
+        app.new_tab(None);
         assert_eq!(app.workspaces[1].tabs.len(), 2);
 
         let mut mobile = Terminal::new(TestBackend::new(40, 60)).unwrap();
@@ -645,7 +645,7 @@ mod tests {
         let _env = crate::persist::test_env("switcher-filter");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
-        app.new_tab();
+        app.new_tab(None);
         app.workspaces[0].tabs[0].name = Some("build".to_string());
         app.workspaces[0].tabs[1].name = Some("deploy".to_string());
         app.open_switcher();

@@ -1034,7 +1034,7 @@ impl App {
             Cmd::CopyMode => {
                 self.begin_copy_mode();
             }
-            Cmd::NewTab => self.new_tab(),
+            Cmd::NewTab => self.new_tab(None),
             Cmd::NextTab => self.cycle_tab(1),
             Cmd::PrevTab => self.cycle_tab(-1),
             Cmd::RenameTab => {

@@ -125,7 +125,7 @@ usage: luvus <command> [args]
 workspaces:
   workspace list             list workspaces
   workspace new              create a workspace in the current directory
-  workspace open <path>      open <path> as a workspace (or focus it if already open)
+  workspace open [<path>]    open <path> as a workspace (or focus it if already open; default: current directory)
   workspace focus <i>        focus workspace i (0-based)
   workspace rename <i> <name>  rename workspace i without changing its folder
   workspace pin <i>          pin workspace i (0-based) in the sidebar
@@ -134,7 +134,7 @@ workspaces:
 
 tabs:
   tab list                   list tabs in the current workspace
-  tab new                    new tab (creates a workspace if none is open)
+  tab new [<path>]           new tab in <path> (default: current directory; creates a workspace if none is open)
   tab focus <n>              focus tab n (1-based)
   tab move <from> <to>       move a tab to an exact position (1-based)
   tab move left|right        move the active tab one position (--tab N targets one)
@@ -145,7 +145,7 @@ tabs:
 panes / agents:
   pane list [--all-tabs]     list panes across every workspace and tab
   pane list --current-tab    list panes and read-only history metrics in the current tab
-  pane split [<id>] [--auto|--right|--down] [--no-focus] [--cwd <path>]   split a pane (default: auto by size, creates a workspace if empty)
+  pane split [<id>] [--auto|--right|--down] [--no-focus] [--cwd <path>]   split a pane (default: auto by size, creates a workspace if empty; --cwd defaults to current directory)
   pane transpose [<id>]     transpose the nearest split without changing focus
   pane focus <id>            focus a pane (jumps to its workspace/tab)
   pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane>)   move a pane within its workspace
@@ -156,6 +156,7 @@ panes / agents:
   pane processes [<id>]      list cached executable identities without exposing arguments
   pane name <name>           name a pane so you can mention it (--pane <id>; --clear)
   pane close [<id>]          close a pane
+  pane cwd [<path>]          update a pane's cached working directory (default: current directory)
   agent list                 list every agent across all workspaces/tabs
   agent start <name> --kind <k> [--pane <id> | --anchor <id>] [--auto|--right|--down] [--timeout <s>] [-- <args>]
                              spawn beside an anchor or reuse a pane, wait until ready, name it
@@ -249,7 +250,7 @@ git:
   git status                 branch, ahead/behind, working tree of the current workspace
   git branches               local branches with tracking
   git log [--limit N]        recent commits
-  git open [<workspace>]     open the git tab for a workspace
+  git open [<workspace>] [--path <path>]  open the git tab for a workspace or the nearest git repo at <path>
   files tree                 print the FILES tree of the active node
   files open <path> [--target pane|tab|preview]   open a file in a view
   files reveal <path>        expand the tree to a path
@@ -2085,6 +2086,37 @@ enum AgentStartTarget {
     },
 }
 
+/// Resolve a CLI `<path>` to an absolute, lexically normalized UTF-8 path in
+/// the client's process, before it crosses the control API. The server is a
+/// different process, so its working directory is not the caller's cwd.
+fn cli_path(raw: Option<&str>, utf8_label: &str) -> Result<String> {
+    let joined = match raw {
+        Some(s) if !s.is_empty() => {
+            let p = std::path::Path::new(s);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::env::current_dir()?.join(p)
+            }
+        }
+        _ => std::env::current_dir()?,
+    };
+    let mut normalized = std::path::PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("{utf8_label} must be valid UTF-8"))
+}
+
 /// The explicit split direction in `args`, or `None` when the caller passed no
 /// direction flag. `None` deliberately leaves `direction` off the wire so an
 /// older server keeps its own left/right default instead of rejecting `"auto"`.
@@ -3295,7 +3327,10 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
         }
 
         ("workspace" | "node", "new") => ("workspace.new".into(), json!({})),
-        ("workspace" | "node", "open") => ("workspace.open".into(), one("path", arg0())),
+        ("workspace" | "node", "open") => (
+            "workspace.open".into(),
+            one("path", Some(cli_path(arg0().as_deref(), "path")?)),
+        ),
         ("workspace" | "node", "focus") => ("workspace.focus".into(), one("workspace", arg0())),
         ("workspace" | "node", "rename") => {
             let usage = "usage: luvus workspace rename <i> <name>";
@@ -3342,7 +3377,10 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
             ))
         }
 
-        ("tab", "new") => ("tab.new".into(), json!({})),
+        ("tab", "new") => (
+            "tab.new".into(),
+            one("cwd", Some(cli_path(arg0().as_deref(), "cwd")?)),
+        ),
         ("tab", "focus") => {
             if rest.len() != 1 {
                 return Err(anyhow!("usage: luvus tab focus <n>"));
@@ -3467,27 +3505,20 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
             if args.iter().any(|a| a == "--no-focus") {
                 obj.insert("focus".to_string(), json!(false));
             }
+            let mut raw_cwd = None;
             for (i, arg) in rest.iter().enumerate() {
                 if arg == "--cwd" {
                     let raw = rest
                         .get(i + 1)
                         .filter(|v| !v.is_empty() && !v.starts_with("--"))
                         .ok_or_else(|| anyhow!("usage: luvus pane split [<id>] [--cwd <path>]"))?;
-                    if obj.contains_key("cwd") {
+                    if raw_cwd.is_some() {
                         return Err(anyhow!("--cwd may be passed only once"));
                     }
-                    let path = std::path::PathBuf::from(raw);
-                    let path = if path.is_absolute() {
-                        path
-                    } else {
-                        std::env::current_dir()?.join(path)
-                    };
-                    let path = path
-                        .to_str()
-                        .ok_or_else(|| anyhow!("--cwd must be valid UTF-8"))?;
-                    obj.insert("cwd".to_string(), json!(path));
+                    raw_cwd = Some(raw.as_str());
                 }
             }
+            obj.insert("cwd".to_string(), json!(cli_path(raw_cwd, "--cwd")?));
             ("pane.split".into(), with_pane(obj))
         }
         ("pane", "transpose") => {
@@ -3640,6 +3671,15 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
                 obj.insert("notification_type".to_string(), json!(notification_type));
             }
             ("pane.report_event".into(), with_pane(obj))
+        }
+        ("pane", "cwd") => {
+            let mut obj = serde_json::Map::new();
+            // A leading numeric arg targets a pane; the path follows it.
+            obj.insert(
+                "cwd".to_string(),
+                json!(cli_path(tail().first().map(String::as_str), "path")?),
+            );
+            ("pane.set_cwd".into(), with_pane(obj))
         }
         ("pane", "" | "list") => match rest {
             [] => ("pane.list".into(), json!({"all_tabs": true})),
@@ -3961,7 +4001,23 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
             }
             ("git.log".into(), Value::Object(obj))
         }
-        ("git", "open") => ("git.open".into(), one("workspace", arg0())),
+        ("git", "open") => {
+            let mut obj = serde_json::Map::new();
+            if let Some(index) = rest.first().filter(|s| !s.starts_with("--")) {
+                obj.insert("workspace".to_string(), json!(index));
+            }
+            let raw = flag(args, "--path");
+            if args.iter().any(|a| a == "--path")
+                && raw.as_deref().is_none_or(|v| v.is_empty() || v.starts_with("--"))
+            {
+                return Err(anyhow!("usage: luvus git open [<workspace>] [--path <path>]"));
+            }
+            obj.insert(
+                "path".to_string(),
+                json!(cli_path(raw.as_deref(), "--path")?),
+            );
+            ("git.open".into(), Value::Object(obj))
+        }
         ("mission", "open") => ("mission.open".into(), one("workspace", arg0())),
         ("mission", other) => {
             return Err(anyhow!(
@@ -5170,6 +5226,8 @@ mod tests {
         let (_, params) = parse(&argv("luvus pane split --cwd nested --auto")).unwrap();
         assert_eq!(params["cwd"], json!(absolute.join("nested")));
         assert_eq!(params["direction"], "auto");
+        let (_, params) = parse(&argv("luvus pane split")).unwrap();
+        assert_eq!(params["cwd"], json!(absolute));
         for command in ["luvus pane split --cwd", "luvus pane split --cwd --down"] {
             assert!(parse(&argv(command))
                 .unwrap_err()
@@ -6536,6 +6594,20 @@ mod tests {
         let (m, p) = parse(&argv("luvus git open 2")).unwrap();
         assert_eq!(m, "git.open");
         assert_eq!(p.get("workspace").and_then(|v| v.as_str()), Some("2"));
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(p.get("path").and_then(|v| v.as_str()), Some(cwd.to_str().unwrap()));
+        let (_, p) = parse(&argv("luvus git open --path ..")).unwrap();
+        assert_eq!(
+            p.get("path").and_then(|v| v.as_str()),
+            Some(cwd.parent().unwrap().to_str().unwrap())
+        );
+        assert!(p.get("workspace").is_none());
+        let (_, p) = parse(&argv("luvus pane cwd 7 nested")).unwrap();
+        assert_eq!(p.get("pane").and_then(|v| v.as_str()), Some("7"));
+        assert_eq!(
+            p.get("cwd").and_then(|v| v.as_str()),
+            Some(cwd.join("nested").to_str().unwrap())
+        );
     }
 
     #[test]

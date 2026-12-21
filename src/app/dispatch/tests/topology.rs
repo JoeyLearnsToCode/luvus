@@ -1496,3 +1496,34 @@ fn rename_pane_is_offered_in_both_menus() {
     let pane = app.layout().focus;
     assert!(AgentMenu::items_for(AgentTarget::Live(pane)).contains(&AgentMenuItem::RenamePane));
 }
+#[test]
+fn pane_set_cwd_only_updates_the_requested_pane_cache() {
+    let (_env, mut app) = app("pane-set-cwd");
+    let base = app.layout().focus;
+    let cwd = crate::persist::config_dir().join("pane-set-cwd-target");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let (workspace, tab) = app.pane_location(base).unwrap();
+    app.dispatch("pane.set_cwd", &json!({"pane": base.0.to_string(), "cwd": cwd}))
+        .unwrap();
+    assert_eq!(app.panes[&base].cwd, cwd);
+    assert_eq!(app.pane_location(base), Some((workspace, tab)));
+    assert!(app.cwd_git_hits.is_empty());
+    assert!(app.runtime_cwd_dirty_panes.is_empty());
+    let error = app
+        .dispatch("pane.set_cwd", &json!({"pane": base.0.to_string(), "cwd": "relative"}))
+        .unwrap_err();
+    assert_eq!(error.0, "invalid_request");
+    assert_eq!(app.panes[&base].cwd, cwd);
+}
+
+#[test]
+fn tab_new_cwd_starts_a_new_tab_in_the_explicit_directory() {
+    let (_env, mut app) = app("tab-new-cwd");
+    let cwd = crate::persist::config_dir().join("tab-new-cwd-target");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let tabs = app.ws().tabs.len();
+    app.dispatch("tab.new", &json!({"cwd": cwd})).unwrap();
+    assert_eq!(app.ws().tabs.len(), tabs + 1);
+    let pane = app.layout().focus;
+    assert_eq!(app.panes[&pane].cwd, cwd);
+}

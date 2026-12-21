@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::shell_syntax::ShellSyntax;
+use std::path::{Path, PathBuf};
 
 pub(in crate::app::dispatch) fn not_found() -> (String, String) {
     ("not_found".to_string(), "pane not found".to_string())
@@ -364,6 +365,28 @@ pub(in crate::app::dispatch) fn validate_bar_action(
         }
     }
     Ok(())
+}
+
+/// A required, non-empty, UTF-8, absolute path to an existing directory.
+/// Shared by every CLI command that routes a `<path>` through the control API.
+pub(in crate::app::dispatch) fn api_path(
+    p: &Value,
+    key: &str,
+) -> Result<PathBuf, (String, String)> {
+    let invalid = |message: &str| ("invalid_request".to_string(), message.to_string());
+    let raw = p
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 4096)
+        .ok_or_else(|| invalid(&format!("{key} must be a non-empty path of at most 4096 bytes")))?;
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(invalid(&format!("{key} must be absolute")));
+    }
+    if !path.is_dir() {
+        return Err(invalid(&format!("{key} must be an existing directory")));
+    }
+    Ok(path.to_path_buf())
 }
 
 /// Require a non-empty string param.

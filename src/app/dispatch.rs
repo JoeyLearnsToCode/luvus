@@ -180,6 +180,7 @@ impl App {
             "pane.edges" => self.api_pane_edges(method, p),
             "pane.list" => self.api_pane_list(method, p),
             "pane.split" => self.api_pane_split(method, p),
+            "pane.set_cwd" => self.api_pane_set_cwd(method, p),
             "pane.move" => self.api_pane_move(method, p),
             "pane.run" => self.api_pane_run(method, p),
             "pane.send_input" => self.api_pane_send_input(method, p),

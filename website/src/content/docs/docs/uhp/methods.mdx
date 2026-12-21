@@ -87,7 +87,7 @@ Luvus release number.
 | workspaces | `workspace.list` · `workspace.get` · `workspace.open` · `workspace.focus` · `workspace.rename` · `workspace.pin` · `workspace.move` · `workspace.move_block` · `workspace.report_metadata` · `workspace.close` |
 | tabs | `tab.list` · `tab.get` · `tab.new` · `tab.focus` · `tab.move` · `tab.swap` · `tab.rename` · `tab.close` |
 | runtime and agents | `session.snapshot` · `agent.start` · `agent.prompt` · `agent.wait` · `events.subscribe` |
-| panes | `pane.list` · `pane.get` · `pane.current` · `pane.layout` · `pane.neighbor` · `pane.edges` · `pane.split` · `pane.move` · `pane.swap` · `pane.transpose` · `pane.focus` · `pane.focus_direction` · `pane.resize` · `pane.zoom` · `pane.rename` · `pane.run` · `pane.send_input` · `pane.read` · `pane.status` · `pane.processes` · `pane.close` · `attach.pane` |
+| panes | `pane.list` · `pane.get` · `pane.current` · `pane.layout` · `pane.neighbor` · `pane.edges` · `pane.split` · `pane.set_cwd` · `pane.move` · `pane.swap` · `pane.transpose` · `pane.focus` · `pane.focus_direction` · `pane.resize` · `pane.zoom` · `pane.rename` · `pane.run` · `pane.send_input` · `pane.read` · `pane.status` · `pane.processes` · `pane.close` · `attach.pane` |
 | layouts | `layout.export` · `layout.apply` · `layout.set_split_ratio` |
 | agents | `agent.list` · `agent.get` · `agent.explain` · `agent.report` · `agent.release` · `agent.start` · `agent.prompt` · `agent.wait` · `agent.name` · `agent.fork` · `agent.send` · `agent.keys` · `agent.read` · `agent.sessions` · `agent.resume` · `pane.report_session` · `pane.release_session` · `pane.report_event` |
 | search | `search` · `search.capabilities` · `search.query` · `search.activate` |
@@ -428,6 +428,15 @@ keep the existing starting-directory behavior. An explicit `cwd` overrides
 `layout.new_pane_to_workspace_root`; if the directory disappears before spawning,
 Luvus retries the target workspace root and then the home directory.
 
+`tab.new` accepts the same optional `cwd` contract: an explicit absolute
+directory starts the new tab there, while omitted or `null` values keep the
+focused-pane cwd chain. `workspace.open` and `pane.set_cwd` also require an
+absolute `path`/`cwd` that names an existing directory. `pane.set_cwd` only
+overwrites one pane's cached cwd; it never moves its PTY, tab, or workspace.
+`git.open` accepts optional `path` with the same validation. With a numeric
+`workspace` index, `path` is ignored; without it, the git tab stays in the
+active workspace and `path` selects the nearest enclosing git repo.
+
 `direction` is now validated: any other value, or a non-string, returns
 `invalid_request`. Earlier servers silently treated an unrecognized value as
 `"right"`, so a caller that sent something like `"vertical"` used to get a
@@ -621,6 +630,11 @@ safely bound a stream read (currently Windows named pipes).
 the pane, queues the launch as one submitted shell action, reserves the unique
 name, and waits for manifest-driven detection without composing separate UHP
 requests.
+
+Each argument reaches the agent as one literal value in the pane's shell. An
+argument that contains a control character, such as a line break or tab, returns
+`invalid_request`. So does one that a PowerShell or `cmd.exe` pane cannot pass
+unchanged, for example one that contains a double quote.
 
 `agent.prompt` takes `target`, `text`, optional `strict` (default `false`),
 optional `terminal_id` (the current PTY lifetime),

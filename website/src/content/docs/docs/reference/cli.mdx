@@ -69,7 +69,7 @@ usage: luvus <command> [args]
 workspaces:
   workspace list             list workspaces
   workspace new              create a workspace in the current directory
-  workspace open <path>      open <path> as a workspace (or focus it if already open)
+  workspace open [<path>]    open <path> as a workspace (or focus it if already open; default: current directory)
   workspace focus <i>        focus workspace i (0-based)
   workspace rename <i> <name>  rename workspace i without changing its folder
   workspace pin <i>          pin workspace i (0-based) in the sidebar
@@ -78,7 +78,7 @@ workspaces:
 
 tabs:
   tab list                   list tabs in the current workspace
-  tab new                    new tab (creates a workspace if none is open)
+  tab new [<path>]           new tab in <path> (default: current directory; creates a workspace if none is open)
   tab focus <n>              focus tab n (1-based)
   tab move <from> <to>       move a tab to an exact position (1-based)
   tab move left|right        move the active tab one position (--tab N targets one)
@@ -89,7 +89,7 @@ tabs:
 panes / agents:
   pane list [--all-tabs]     list panes across every workspace and tab
   pane list --current-tab    list panes and read-only history metrics in the current tab
-  pane split [<id>] [--auto|--right|--down] [--no-focus] [--cwd <path>]   split a pane (default: auto by size, creates a workspace if empty)
+  pane split [<id>] [--auto|--right|--down] [--no-focus] [--cwd <path>]   split a pane (default: auto by size, creates a workspace if empty; --cwd defaults to current directory)
   pane transpose [<id>]     transpose the nearest split without changing focus
   pane focus <id>            focus a pane (jumps to its workspace/tab)
   pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane>)   move a pane within its workspace
@@ -100,6 +100,7 @@ panes / agents:
   pane processes [<id>]      list cached executable identities without exposing arguments
   pane name <name>           name a pane so you can mention it (--pane <id>; --clear)
   pane close [<id>]          close a pane
+  pane cwd [<path>]          update a pane's cached working directory (default: current directory)
   agent list                 list every agent across all workspaces/tabs
   agent start <name> --kind <k> [--pane <id> | --anchor <id>] [--auto|--right|--down] [--timeout <s>] [-- <args>]
                              spawn beside an anchor or reuse a pane, wait until ready, name it
@@ -193,7 +194,7 @@ git:
   git status                 branch, ahead/behind, working tree of the current workspace
   git branches               local branches with tracking
   git log [--limit N]        recent commits
-  git open [<workspace>]     open the git tab for a workspace
+  git open [<workspace>] [--path <path>]  open the git tab for a workspace or the nearest git repo at <path>
   files tree                 print the FILES tree of the active node
   files open <path> [--target pane|tab|preview]   open a file in a view
   files reveal <path>        expand the tree to a path
@@ -341,6 +342,15 @@ root-first mode. Relative paths resolve against the CLI caller's current directo
 The server requires a non-empty absolute path of at most 4096 bytes that names
 an existing directory. If it disappears before spawning, Luvus retries the target
 workspace root and then the home directory.
+
+`workspace open`, `tab new`, `pane split --cwd`, `git open --path`, and
+`pane cwd` resolve `<path>` in the CLI process: an omitted path means the CLI
+caller's current directory, and relative paths resolve against it. The path is
+normalized lexically and sent as an absolute path, because the server runs in a
+different process. `git open` without a `<workspace>` index always opens the git
+tab in the active workspace; `--path <path>` then selects the nearest enclosing
+git repository. `pane cwd` only updates a pane's cached working directory,
+which feeds later `tab new` and `pane split` starting directories.
 
 `luvus uhp capabilities` on the owner endpoint reports supported methods. The same RPC through paired `luvus uhp access` adds `access.mode`, `access.allowed_methods`, and gateway connection/request limits; use that effective set for permission-aware clients.
 

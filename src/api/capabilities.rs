@@ -52,6 +52,7 @@ pub const METHODS: &[&str] = &[
     "pane.neighbor",
     "pane.edges",
     "pane.split",
+    "pane.set_cwd",
     "pane.move",
     "pane.swap",
     "pane.transpose",

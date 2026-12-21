@@ -564,10 +564,20 @@ impl App {
     pub(super) fn api_git_open(&mut self, method: &str, p: &Value) -> DispatchResult {
         let _ = (method, p);
         {
-            let i = param_usize(p, "workspace")
-                .or_else(|| param_usize(p, "node"))
-                .unwrap_or(self.active_ws);
-            self.open_git_tab(i);
+            let i = param_usize(p, "workspace").or_else(|| param_usize(p, "node"));
+            // An explicit index selects that workspace's own repo. Without an
+            // index, `path` never moves the git tab out of the active
+            // workspace: it only picks the repo to show there.
+            let wsi = i.unwrap_or(self.active_ws);
+            let path = if i.is_some() {
+                None
+            } else {
+                match p.get("path") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(api_path(p, "path")?),
+                }
+            };
+            self.open_git_tab_at(wsi, path);
             Ok(json!({"type":"ok","git": self.active_is_git()}))
         }
     }

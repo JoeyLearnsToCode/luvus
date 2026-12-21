@@ -3353,7 +3353,7 @@ impl App {
         if let Some((i, _)) = self.tab_rects.iter().find(|(_, rect)| hit(*rect)) {
             let i = *i;
             if i >= self.ws().tabs.len() {
-                self.new_tab(); // the "+" button
+                self.new_tab(None); // the "+" button
             } else {
                 self.switch_tab(i);
             }
@@ -6468,8 +6468,8 @@ mod tests {
         let _env = crate::persist::test_env("direct-shortcut-repeat");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = crate::app::App::new(80, 24, tx).unwrap();
-        app.new_tab();
-        app.new_tab();
+        app.new_tab(None);
+        app.new_tab(None);
         app.workspaces[app.active_ws].active_tab = 0;
         app.config.direct_keybindings.insert(
             crate::app::keys::Cmd::NextTab.id().into(),
@@ -7329,7 +7329,7 @@ mod tests {
             "alt+down".into(),
         );
         app.direct_keymap = crate::app::keys::build_direct_keymap(&app.config.direct_keybindings);
-        app.new_tab();
+        app.new_tab(None);
         let active_tab = app.ws().active_tab;
         app.file_tree.cursor = 0;
         assert!(app.handle_event(event(KeyCode::Down, KeyEventKind::Press)));

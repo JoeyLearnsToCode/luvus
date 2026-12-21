@@ -1312,7 +1312,17 @@ static HELP: &[Translation] = &[
         "현재 디렉터리에 작업 공간 만들기"
     ),
     tr!(
-        "open <path> as a workspace (or focus it if already open)",
+        "open <path> as a workspace (or focus it if already open; default: current directory)",
+        "abrir <path> como espacio de trabajo (o enfocarlo si ya está abierto; por defecto: directorio actual)",
+        "abrir <path> como espaço de trabalho (ou focar se já estiver aberto; padrão: diretório atual)",
+        "ouvrir <path> comme espace de travail (ou l'activer s'il est déjà ouvert ; par défaut : dossier actuel)",
+        "<path> als Arbeitsbereich öffnen (oder fokussieren, falls bereits offen; Standard: aktuelles Verzeichnis)",
+        "buka <path> sebagai ruang kerja (atau fokuskan jika sudah terbuka; bawaan: direktori saat ini)",
+        "将 <path> 作为工作区打开（已打开则聚焦；默认：当前目录）",
+        "<path> をワークスペースとして開く（既に開いていればフォーカス；既定：現在のディレクトリ）",
+        "<path>를 작업 공간으로 열기 (이미 열려 있으면 포커스; 기본값: 현재 디렉터리)"
+    ),
+    tr!(
         "abrir <path> como espacio de trabajo (o enfocarlo si ya está abierto)",
         "abrir <path> como espaço de trabalho (ou focar se já estiver aberto)",
         "ouvrir <path> comme espace de travail (ou l'activer s'il est déjà ouvert)",
@@ -1389,6 +1399,15 @@ static HELP: &[Translation] = &[
         "현재 작업 공간의 탭 나열"
     ),
     tr!(
+        "new tab in <path> (default: current directory; creates a workspace if none is open)",
+        "nueva pestaña en <path> (por defecto: directorio actual; crea un espacio de trabajo si no hay ninguno abierto)",
+        "nova aba em <path> (padrão: diretório atual; cria um espaço de trabalho se nenhum estiver aberto)",
+        "nouvel onglet dans <path> (par défaut : dossier actuel ; crée un espace de travail si aucun n'est ouvert)",
+        "neuer Tab in <path> (Standard: aktuelles Verzeichnis; erstellt einen Arbeitsbereich, wenn keiner geöffnet ist)",
+        "tab baru di <path> (bawaan: direktori saat ini; membuat ruang kerja jika belum ada yang terbuka)",
+        "在 <path> 中新建标签页（默认：当前目录；没有打开的工作区时创建一个）",
+        "<path> に新しいタブ（既定：現在のディレクトリ；ワークスペースがない場合は作成）",
+        "<path>에 새 탭 (기본값: 현재 디렉터리; 열린 작업 공간이 없으면 생성)",
         "new tab (creates a workspace if none is open)",
         "nueva pestaña (crea un espacio de trabajo si no hay ninguno abierto)",
         "nova aba (cria um espaço de trabalho se nenhum estiver aberto)",
@@ -1488,6 +1507,15 @@ static HELP: &[Translation] = &[
         "모든 작업 공간과 탭의 패널 나열"
     ),
     tr!(
+        "split a pane (default: auto by size, creates a workspace if empty; --cwd defaults to current directory)",
+        "dividir un panel (predeterminado: automático según el tamaño, crea un espacio de trabajo si está vacío; --cwd usa el directorio actual)",
+        "dividir um painel (padrão: automático pelo tamanho, cria um espaço de trabalho se estiver vazio; --cwd usa o diretório atual)",
+        "diviser un volet (par défaut : automatique selon la taille, crée un espace de travail si vide ; --cwd utilise le dossier actuel)",
+        "Bereich teilen (Standard: automatisch nach Größe, erstellt bei Leerstand einen Arbeitsbereich; --cwd nutzt das aktuelle Verzeichnis)",
+        "bagi panel (bawaan: otomatis menurut ukuran, membuat ruang kerja jika kosong; --cwd menggunakan direktori saat ini)",
+        "拆分窗格（默认：按长宽自动选择方向，空状态时创建工作区；--cwd 默认为当前目录）",
+        "ペインを分割（既定：サイズに応じて自動、空の場合はワークスペースを作成；--cwd は現在のディレクトリ）",
+        "패널 분할 (기본값: 크기에 따라 자동 분할, 비어 있으면 작업 공간 생성; --cwd는 현재 디렉터리)",
         "split a pane (default: auto by size, creates a workspace if empty)",
         "dividir un panel (predeterminado: automático según el tamaño, crea un espacio de trabajo si está vacío)",
         "dividir um painel (padrão: automático pelo tamanho, cria um espaço de trabalho se estiver vazio)",
@@ -1596,6 +1624,17 @@ static HELP: &[Translation] = &[
         "命名窗格以便引用（--pane <id>；--clear）",
         "参照できるようペインに名前を付ける（--pane <id>; --clear）",
         "패널을 참조할 수 있도록 이름 지정 (--pane <id>; --clear)"
+    ),
+    tr!(
+        "update a pane's cached working directory (default: current directory)",
+        "actualizar el directorio de trabajo en caché de un panel (por defecto: directorio actual)",
+        "atualizar o diretório de trabalho em cache de um painel (padrão: diretório atual)",
+        "mettre à jour le dossier de travail mis en cache d'un volet (par défaut : dossier actuel)",
+        "zwischengespeichertes Arbeitsverzeichnis eines Bereichs aktualisieren (Standard: aktuelles Verzeichnis)",
+        "perbarui direktori kerja yang di-cache pada panel (bawaan: direktori saat ini)",
+        "更新窗格缓存的工作目录（默认：当前目录）",
+        "ペインにキャッシュされた作業ディレクトリを更新（既定：現在のディレクトリ）",
+        "패널에 캐시된 작업 디렉터리 업데이트 (기본값: 현재 디렉터리)"
     ),
     tr!(
         "close a pane",
@@ -2291,6 +2330,15 @@ static HELP: &[Translation] = &[
         "최근 커밋"
     ),
     tr!(
+        "open the git tab for a workspace or the nearest git repo at <path>",
+        "abrir la pestaña Git de un espacio de trabajo o el repositorio Git más cercano en <path>",
+        "abrir a aba Git de um espaço de trabalho ou o repositório Git mais próximo em <path>",
+        "ouvrir l'onglet Git d'un espace de travail ou du dépôt Git le plus proche dans <path>",
+        "Git-Tab für einen Arbeitsbereich oder das nächste Git-Repo in <path> öffnen",
+        "buka tab Git untuk ruang kerja atau repo Git terdekat di <path>",
+        "打开工作区的 Git 标签页，或 <path> 处最近的 Git 仓库",
+        "ワークスペースの Git タブ、または <path> の最も近い Git リポジトリを開く",
+        "작업 공간 또는 <path>에서 가장 가까운 git 저장소의 git 탭 열기",
         "open the git tab for a workspace",
         "abrir la pestaña Git de un espacio de trabajo",
         "abrir a aba Git de um espaço de trabalho",
@@ -2987,6 +3035,28 @@ static TEXT: &[Translation] = &[
         "--cwd 只能指定一次",
         "--cwd は一度だけ指定できます",
         "--cwd는 한 번만 지정할 수 있습니다"
+    ),
+    tr!(
+        "path must be valid UTF-8",
+        "path debe ser UTF-8 válido",
+        "path deve ser UTF-8 válido",
+        "path doit être un UTF-8 valide",
+        "path muss gültiges UTF-8 sein",
+        "path harus berupa UTF-8 yang valid",
+        "path 必须是有效的 UTF-8",
+        "path は有効な UTF-8 である必要があります",
+        "path는 유효한 UTF-8이어야 합니다"
+    ),
+    tr!(
+        "--path must be valid UTF-8",
+        "--path debe ser UTF-8 válido",
+        "--path deve ser UTF-8 válido",
+        "--path doit être un UTF-8 valide",
+        "--path muss gültiges UTF-8 sein",
+        "--path harus berupa UTF-8 yang valid",
+        "--path 必须是有效的 UTF-8",
+        "--path は有効な UTF-8 である必要があります",
+        "--path는 유효한 UTF-8이어야 합니다"
     ),
     tr!(
         "--cwd must be valid UTF-8",

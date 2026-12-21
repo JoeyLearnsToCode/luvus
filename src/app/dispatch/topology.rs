@@ -156,24 +156,7 @@ impl App {
         {
             let cwd = match p.get("cwd") {
                 None | Some(Value::Null) => None,
-                Some(value) => {
-                    let invalid =
-                        |message: &str| ("invalid_request".to_string(), message.to_string());
-                    let cwd = value
-                        .as_str()
-                        .filter(|cwd| !cwd.is_empty() && cwd.len() <= 4096)
-                        .ok_or_else(|| {
-                            invalid("cwd must be a non-empty path of at most 4096 bytes")
-                        })?;
-                    let path = Path::new(cwd);
-                    if !path.is_absolute() {
-                        return Err(invalid("cwd must be absolute"));
-                    }
-                    if !path.is_dir() {
-                        return Err(invalid("cwd must be an existing directory"));
-                    }
-                    Some(path.to_path_buf())
-                }
+                Some(_) => Some(api_path(p, "cwd")?),
             };
             if self.workspaces.is_empty() && !self.ensure_workspace_for_terminal() {
                 return Err((
@@ -216,6 +199,25 @@ impl App {
                 "workspace": workspace.to_string(),
                 "tab": (tab + 1).to_string(),
             }))
+        }
+    }
+
+    /// Overwrite one pane's cached working directory without touching its PTY,
+    /// workspace, or tab. Explicit `<path>` wins over the next cwd scan.
+    pub(super) fn api_pane_set_cwd(&mut self, method: &str, p: &Value) -> DispatchResult {
+        let _ = (method, p);
+        {
+            reject_api_fields(p, &["pane", "cwd"])?;
+            let id = self.resolve_pane(p)?.ok_or_else(not_found)?;
+            let cwd = api_path(p, "cwd")?;
+            let Some(pane) = self.panes.get_mut(&id) else {
+                return Err(not_found());
+            };
+            pane.cwd = cwd;
+            self.cwd_git_hits.remove(&id);
+            self.runtime_cwd_dirty_panes.remove(&id);
+            self.session_dirty = true;
+            Ok(json!({"type":"ok","pane": id.0.to_string()}))
         }
     }
 
@@ -954,7 +956,7 @@ impl App {
             // must NOT steal focus from the workspace a restored session left
             // you on. An explicit `luvus workspace open <path>` omits it and
             // still focuses.
-            let path = PathBuf::from(req_str(p, "path")?);
+            let path = api_path(p, "path")?;
             let focus = p.get("focus").and_then(|v| v.as_bool()).unwrap_or(true);
             match self
                 .workspaces
@@ -1116,6 +1118,10 @@ impl App {
     pub(super) fn api_tab_new(&mut self, method: &str, p: &Value) -> DispatchResult {
         let _ = (method, p);
         {
+            let cwd = match p.get("cwd") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(api_path(p, "cwd")?),
+            };
             if self.workspaces.is_empty() {
                 if !self.ensure_workspace_for_terminal() {
                     return Err((
@@ -1124,7 +1130,7 @@ impl App {
                     ));
                 }
             } else {
-                self.new_tab();
+                self.new_tab(cwd);
             }
             Ok(json!({
                 "type":"tab",
@@ -1940,7 +1946,7 @@ mod tests {
         let engine = app.panes[&pane].engine.clone();
         app.split(crate::layout::Axis::Col);
         let target_focus = app.layout().focus;
-        app.new_tab();
+        app.new_tab(None);
         let active_tab = app.ws().active_tab;
         let active_focus = app.layout().focus;
         app.zoomed = true;

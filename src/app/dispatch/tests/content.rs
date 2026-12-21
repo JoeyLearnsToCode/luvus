@@ -137,3 +137,17 @@ fn diff_api_validates_anchors_and_preserves_atomic_note_lifecycle() {
     .unwrap()
     .is_empty());
 }
+#[test]
+fn git_open_path_finds_the_nearest_repo_without_leaving_the_active_workspace() {
+    let (_env, mut app) = app("git-open-path");
+    let home = std::path::PathBuf::from(std::env::var_os("LUVUS_HOME").unwrap());
+    let repo = home.join("repo");
+    let nested = repo.join("src").join("deep");
+    std::fs::create_dir_all(&nested).unwrap();
+    run_git(&repo, &["init", "-q"]);
+    let active_ws = app.active_ws;
+    let out = app.dispatch("git.open", &json!({"path": nested})).unwrap();
+    assert_eq!(out["git"], true);
+    assert_eq!(app.active_ws, active_ws);
+    assert_eq!(app.active_git().unwrap().repo_root, repo);
+}

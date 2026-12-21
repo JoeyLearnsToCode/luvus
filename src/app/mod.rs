@@ -4212,6 +4212,7 @@ impl App {
                             sid,
                             ps.agent_launch.as_deref(),
                             config.resume_launch_flags,
+                            &shell,
                         )
                     });
                     let resume_argv = resume.as_deref().and_then(|r| {
@@ -6450,14 +6451,17 @@ impl App {
         self.fork_agent_pane(pane, axis, true).is_ok()
     }
 
-    fn new_tab(&mut self) {
-        // A new tab starts where the user is: the first existing directory in the
-        // candidate chain (focused pane's cwd → workspace root → $HOME), the same
-        // way `split` and `new_workspace` do, or the workspace root when
+    fn new_tab(&mut self, cwd: Option<PathBuf>) {
+        // A CLI `tab new <path>` supplies its own directory. Everything else
+        // (shortcuts, the "+" button, the switcher) starts where the user is:
+        // the first existing directory in the candidate chain (focused pane's
+        // cwd → workspace root → $HOME), the same way `split` and
+        // `new_workspace` do, or the workspace root when
         // `layout.new_pane_to_workspace_root` is set. The synchronous spawn path
-        // falls back to $HOME internally, so the chain's head is enough here. The
-        // workspace root itself stays fixed, so the static-workspace model holds.
-        let Some(cwd) = self.spawn_cwds().into_iter().next() else {
+        // falls back to $HOME internally, so the chain's head is enough here.
+        // The workspace root itself stays fixed, so the static-workspace model
+        // holds.
+        let Some(cwd) = cwd.or_else(|| self.spawn_cwds().into_iter().next()) else {
             return;
         };
         if let Some(id) = self.spawn_into(cwd) {
@@ -13881,9 +13885,9 @@ mod tests {
         let external = app.layout().focus;
         app.backend_non_restorable.insert(external);
 
-        app.new_tab();
+        app.new_tab(None);
         let expected_tab = app.ws().tabs[1].id.clone();
-        app.new_tab();
+        app.new_tab(None);
         app.workspaces[0].active_tab = 1;
 
         let snapshot = persist::snapshot(&app);
@@ -17146,11 +17150,13 @@ fi
 
         let (agent, sid) = ps.agent_session.clone().unwrap();
         assert_eq!(
-            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), true).as_deref(),
+            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), true, "sh")
+                .as_deref(),
             Some("devin --resume 'quiet-meadow' '--permission-mode' 'auto'\r")
         );
         assert_eq!(
-            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), false).as_deref(),
+            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), false, "sh")
+                .as_deref(),
             Some("devin --resume 'quiet-meadow'\r")
         );
     }
@@ -17219,7 +17225,7 @@ fi
                 .map(|(_, ps)| ps)
                 .unwrap();
             let (agent, sid) = ps.agent_session.clone().unwrap();
-            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), true).unwrap()
+            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), true, "sh").unwrap()
         };
         let (ca, cb) = (cmd(a), cmd(b));
         assert!(ca.contains("'--model' 'opus'"), "{ca}");
@@ -17276,7 +17282,8 @@ fi
 
         // And the command that would actually run carries no stray options.
         let (a, sid) = ps.agent_session.clone().unwrap();
-        let cmd = crate::agent::resume_for(&a, &sid, ps.agent_launch.as_deref(), true).unwrap();
+        let cmd =
+            crate::agent::resume_for(&a, &sid, ps.agent_launch.as_deref(), true, "sh").unwrap();
         assert!(!cmd.contains("opus"), "{cmd}");
         assert_eq!(cmd, crate::agent::resume_command(&a, &sid).unwrap());
     }
@@ -19997,7 +20004,7 @@ fi
         assert!(
             matches!(app.pane_navigation.unwrap().candidate, PaneNavigationTarget::Pane(id) if id == left)
         );
-        app.new_tab();
+        app.new_tab(None);
         let new_tab_focus = app.layout().focus;
         app.handle_event(key(KeyCode::Enter));
         assert_eq!(app.mode, Mode::Normal);

@@ -23,6 +23,12 @@ impl App {
     /// to the now-active workspace's focused pane's actual live cwd before
     /// giving up.
     pub fn open_git_tab(&mut self, wsi: usize) {
+        self.open_git_tab_at(wsi, None);
+    }
+
+    /// Open the git tab at an explicit `path`, walking up to the nearest repo
+    /// root first. The git tab stays in `wsi`; `path` only selects what it shows.
+    pub fn open_git_tab_at(&mut self, wsi: usize, path: Option<PathBuf>) {
         if wsi >= self.workspaces.len() {
             return;
         }
@@ -32,12 +38,19 @@ impl App {
             return;
         }
         let ws_root = self.workspaces[wsi].cwd.clone();
-        let mut root = ws_root.clone();
-        let mut check = local::repo_check(&root);
+        let (mut root, mut check) = match &path {
+            Some(path) => {
+                // `git_root` is a filesystem-only `.git` ancestor probe, so a
+                // nested folder resolves without spawning a git subprocess.
+                let root = crate::platform::git_root(path).unwrap_or_else(|| path.clone());
+                (root.clone(), local::repo_check(&root))
+            }
+            None => (ws_root.clone(), local::repo_check(&ws_root)),
+        };
         // Only fall back on an ordinary "not a repo" root. A workspace-root
         // `Error` (broken `git`, bad `PATH`, ...) must still surface as a
         // toast, even when the focused pane happens to be a valid repo.
-        if matches!(check, local::RepoCheck::NotRepo) {
+        if path.is_none() && matches!(check, local::RepoCheck::NotRepo) {
             let pane_cwd = self.focused_cwd();
             if pane_cwd != ws_root {
                 let pane_check = local::repo_check(&pane_cwd);

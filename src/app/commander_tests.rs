@@ -1228,7 +1228,7 @@ fn task_target_tab_stays_in_pane_choices_until_enter_accepts_it() {
     let (tx, _) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let first = app.layout().focus;
-    app.new_tab();
+    app.new_tab(None);
     let second = app.layout().focus;
     app.status.get_mut(&first).unwrap().agent = "codex".into();
     app.status.get_mut(&second).unwrap().agent = "codex".into();
@@ -1796,7 +1796,7 @@ fn inline_mentions_select_multiple_exact_panes_without_entering_the_message() {
     let (tx, _) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let first = app.layout().focus;
-    app.new_tab();
+    app.new_tab(None);
     let second = app.layout().focus;
     app.status.get_mut(&first).unwrap().agent = "zsh".into();
     app.status.get_mut(&second).unwrap().agent = "zsh".into();
@@ -1840,9 +1840,9 @@ fn adjacent_mentions_share_only_their_following_segment() {
     let (tx, _) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let first = app.layout().focus;
-    app.new_tab();
+    app.new_tab(None);
     let second = app.layout().focus;
-    app.new_tab();
+    app.new_tab(None);
     let third = app.layout().focus;
     let draft = format!("@p{} @p{} review this @p{} ls", first.0, second.0, third.0);
     let plan = app.commander_parse(&draft).unwrap();
@@ -1881,7 +1881,7 @@ fn adjacent_mentions_submit_one_command_to_four_shell_panes() {
     let mut app = App::new(80, 24, tx).unwrap();
     let mut panes = vec![app.layout().focus];
     for _ in 1..4 {
-        app.new_tab();
+        app.new_tab(None);
         panes.push(app.layout().focus);
     }
     let mut receivers = Vec::new();
@@ -1927,7 +1927,7 @@ fn agent_prompt_and_shell_command_do_not_leak_across_segments() {
     let (tx, _) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let agent = app.layout().focus;
-    app.new_tab();
+    app.new_tab(None);
     let shell = app.layout().focus;
     app.status.get_mut(&agent).unwrap().agent = "claude".into();
     let rail = "─".repeat(80);
@@ -1982,7 +1982,7 @@ fn partial_delivery_keeps_receipts_but_clears_mixed_draft() {
     let (tx, _) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let first = app.layout().focus;
-    app.new_tab();
+    app.new_tab(None);
     let second = app.layout().focus;
     let draft = format!("@p{} echo ready @p{} ls", first.0, second.0);
     let plan = app.commander_parse(&draft).unwrap();
@@ -2014,7 +2014,7 @@ fn named_scope_paths_resolve_one_pane_and_tab_completes_them() {
     let (tx, _) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let first = app.layout().focus;
-    app.new_tab();
+    app.new_tab(None);
     let second = app.layout().focus;
     app.workspaces[0].name = "my project".into();
     app.workspaces[0].tabs[1].name = Some("review work".into());
@@ -2071,7 +2071,7 @@ fn tab_completes_the_typed_at_in_place_with_a_pane_name() {
     let (tx, _) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let first = app.layout().focus;
-    app.new_tab();
+    app.new_tab(None);
     let second = app.layout().focus;
     app.set_agent_name(first, Some("build"));
     app.set_agent_name(second, Some("shell_two"));
@@ -2109,7 +2109,7 @@ fn split_actions_target_exact_panes_and_cannot_repeat_on_enter() {
     let (tx, _) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let first = app.layout().focus;
-    app.new_tab();
+    app.new_tab(None);
     let second = app.layout().focus;
     app.workspaces[0].tabs[1].name = Some("shell".into());
     app.set_agent_name(first, Some("build"));
@@ -2505,7 +2505,7 @@ fn multiple_mentions_send_directly_without_changing_layout_or_focus() {
     let mut app = App::new(80, 24, tx).unwrap();
     let first = app.layout().focus;
     app.status.get_mut(&first).unwrap().agent = "zsh".into();
-    app.new_tab();
+    app.new_tab(None);
     let second = app.layout().focus;
     app.status.get_mut(&second).unwrap().agent = "zsh".into();
     let (first_tx, first_rx) = std::sync::mpsc::channel();
@@ -2570,7 +2570,7 @@ fn prefix_navigation_keeps_the_strip_visible_and_preserves_targets() {
     let _env = crate::persist::test_env("commander-navigation");
     let (tx, _) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
-    app.new_tab();
+    app.new_tab(None);
     app.switch_tab(0);
     app.new_workspace();
     app.cycle_workspace(-1);
@@ -2654,7 +2654,7 @@ fn clicking_the_strip_in_prefix_mode_resumes_editing() {
     let _env = crate::persist::test_env("commander-prefix-click");
     let (tx, _) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
-    app.new_tab();
+    app.new_tab(None);
     app.switch_tab(0);
     app.open_commander();
     app.commander_area = Some(Rect::new(0, 20, 80, 4));
@@ -2689,7 +2689,7 @@ fn clicking_another_tab_works_while_the_strip_stays_open() {
     let _env = crate::persist::test_env("commander-tab-click");
     let (tx, _) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
-    app.new_tab();
+    app.new_tab(None);
     app.switch_tab(0);
     app.open_commander();
     let draft = app.commander.as_ref().unwrap().draft.clone();

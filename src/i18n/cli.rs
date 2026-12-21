@@ -1323,6 +1323,7 @@ static HELP: &[Translation] = &[
         "<path>를 작업 공간으로 열기 (이미 열려 있으면 포커스; 기본값: 현재 디렉터리)"
     ),
     tr!(
+        "open <path> as a workspace (or focus it if already open)",
         "abrir <path> como espacio de trabajo (o enfocarlo si ya está abierto)",
         "abrir <path> como espaço de trabalho (ou focar se já estiver aberto)",
         "ouvrir <path> comme espace de travail (ou l'activer s'il est déjà ouvert)",
@@ -1408,6 +1409,8 @@ static HELP: &[Translation] = &[
         "在 <path> 中新建标签页（默认：当前目录；没有打开的工作区时创建一个）",
         "<path> に新しいタブ（既定：現在のディレクトリ；ワークスペースがない場合は作成）",
         "<path>에 새 탭 (기본값: 현재 디렉터리; 열린 작업 공간이 없으면 생성)",
+    ),
+    tr!(
         "new tab (creates a workspace if none is open)",
         "nueva pestaña (crea un espacio de trabajo si no hay ninguno abierto)",
         "nova aba (cria um espaço de trabalho se nenhum estiver aberto)",
@@ -1516,6 +1519,8 @@ static HELP: &[Translation] = &[
         "拆分窗格（默认：按长宽自动选择方向，空状态时创建工作区；--cwd 默认为当前目录）",
         "ペインを分割（既定：サイズに応じて自動、空の場合はワークスペースを作成；--cwd は現在のディレクトリ）",
         "패널 분할 (기본값: 크기에 따라 자동 분할, 비어 있으면 작업 공간 생성; --cwd는 현재 디렉터리)",
+    ),
+    tr!(
         "split a pane (default: auto by size, creates a workspace if empty)",
         "dividir un panel (predeterminado: automático según el tamaño, crea un espacio de trabajo si está vacío)",
         "dividir um painel (padrão: automático pelo tamanho, cria um espaço de trabalho se estiver vazio)",
@@ -2339,6 +2344,8 @@ static HELP: &[Translation] = &[
         "打开工作区的 Git 标签页，或 <path> 处最近的 Git 仓库",
         "ワークスペースの Git タブ、または <path> の最も近い Git リポジトリを開く",
         "작업 공간 또는 <path>에서 가장 가까운 git 저장소의 git 탭 열기",
+    ),
+    tr!(
         "open the git tab for a workspace",
         "abrir la pestaña Git de un espacio de trabajo",
         "abrir a aba Git de um espaço de trabalho",

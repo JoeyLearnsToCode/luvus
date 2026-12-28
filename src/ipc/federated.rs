@@ -500,7 +500,7 @@ fn session_switch_target(
 /// here so a failed handoff still unwinds through `run`'s terminal cleanup.
 fn reconnect_session(
     name: &str,
-    input: &InputRoute,
+    input: &ShellInputRoute,
 ) -> Result<(crate::ipc::transport::Conn, Vec<MachineProfile>)> {
     // Park the sole terminal reader before the retired channel is dropped, so
     // an event arriving during the handoff cannot stop the input thread.
@@ -514,12 +514,12 @@ fn reconnect_session(
 }
 
 #[derive(Clone, Default)]
-struct InputRoute {
+struct ShellInputRoute {
     events: Arc<Mutex<Option<Sender<ShellEvent>>>>,
     closed: Arc<AtomicBool>,
 }
 
-impl InputRoute {
+impl ShellInputRoute {
     /// Install the channel owned by one local handshake. `None` parks the sole
     /// input reader during a handoff.
     fn replace(&self, events: Option<Sender<ShellEvent>>) {
@@ -548,7 +548,7 @@ impl InputRoute {
 
 #[derive(Default)]
 struct ShellInput {
-    route: InputRoute,
+    route: ShellInputRoute,
     started: bool,
     colors: Arc<Mutex<Option<crate::terminal::theme_probe::TerminalColors>>>,
     graphics_supported: bool,

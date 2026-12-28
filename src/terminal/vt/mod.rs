@@ -276,7 +276,8 @@ pub struct DamageSnapshot {
     pub rows: Vec<DamageRow>,
 }
 
-/// Visible rows occupied by Codex's composer, including its blank padding rows.
+/// Visible rows occupied by Codex's composer, including its blank or ruled
+/// padding rows.
 /// Luvus uses this geometry only for the optional theme-aware composer frame;
 /// the terminal engine remains responsible for recognizing the live grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -524,6 +525,12 @@ pub trait VtEngine: Send {
     /// Revision observed at the first absent producer process scan.
     fn program_status_revision(&self) -> u64 {
         0
+    }
+
+    /// Revision of the newest current report older than `clock`, which is on
+    /// the clock of process start times.
+    fn program_status_revision_before(&self, _clock: std::time::Duration) -> Option<u64> {
+        None
     }
 
     /// Clear only transient reports belonging to the absent producer boundary.

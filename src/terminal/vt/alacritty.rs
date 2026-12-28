@@ -195,9 +195,11 @@ impl EventListener for EventProxy {
             }
             Event::ProgramStatusPromptStart => {
                 if let Ok(mut pending) = self.program_status.lock() {
-                    let count = pending.records.records().count();
+                    // Leaving a result behind keeps its record but ends its
+                    // authority, which the app must also hear about.
+                    let before = pending.records.current_shape();
                     pending.records.prompt_start();
-                    pending.changed |= count != pending.records.records().count();
+                    pending.changed |= before != pending.records.current_shape();
                     if pending.changed {
                         self.tx.notify_program_status();
                     }
@@ -205,9 +207,9 @@ impl EventListener for EventProxy {
             }
             Event::ProgramStatusCommandStart => {
                 if let Ok(mut pending) = self.program_status.lock() {
-                    let count = pending.records.records().count();
+                    let before = pending.records.current_shape();
                     pending.records.command_start();
-                    pending.changed |= count != pending.records.records().count();
+                    pending.changed |= before != pending.records.current_shape();
                     if pending.changed {
                         self.tx.notify_program_status();
                     }
@@ -414,6 +416,21 @@ impl AlacrittyEngine {
             kitty_keyboard: true,
             ..Config::default()
         });
+    }
+
+    /// A solid full-width `─` line, as agents draw above and below their input.
+    fn row_is_rail(&self, row: usize) -> bool {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let mut rails = 0;
+        for col in 0..cols {
+            match grid[Line(row as i32)][Column(col)].c {
+                '─' => rails += 1,
+                ' ' | '\0' => {}
+                _ => return false,
+            }
+        }
+        rails >= cols - 2
     }
 
     fn write_retained_row(&self, index: usize, output: &mut String) -> bool {
@@ -779,12 +796,22 @@ impl VtEngine for AlacrittyEngine {
             .rev()
             .find(|&row| row_has_prompt(row))?;
         let top = prompt.checked_sub(1)?;
-        if !row_is_blank(top) || (prompt..=cursor).any(row_is_blank) {
+        // Codex draws rails instead of blank padding rows when it cannot read
+        // the terminal's background colour. Both edges must be the same kind.
+        let ruled = self.row_is_rail(top);
+        let row_is_edge = |row: usize| {
+            if ruled {
+                self.row_is_rail(row)
+            } else {
+                row_is_blank(row)
+            }
+        };
+        if !row_is_edge(top) || (prompt..=cursor).any(|row| row_is_blank(row) || row_is_edge(row)) {
             return None;
         }
 
         let bottom_limit = (cursor + 8).min(rows - 1);
-        let bottom = ((cursor + 1)..=bottom_limit).find(|&row| row_is_blank(row))?;
+        let bottom = ((cursor + 1)..=bottom_limit).find(|&row| row_is_edge(row))?;
         Some(CodexComposerRegion {
             top: top as u16,
             bottom: bottom as u16,
@@ -808,17 +835,6 @@ impl VtEngine for AlacrittyEngine {
 
         // Claude's input is between two solid full-width rails. Its theme
         // picker also has a selected `❯` item, but not this live geometry.
-        let row_is_rail = |row: usize| {
-            let mut rails = 0;
-            for col in 0..cols {
-                match grid[Line(row as i32)][Column(col)].c {
-                    '─' => rails += 1,
-                    ' ' | '\0' => {}
-                    _ => return false,
-                }
-            }
-            rails >= cols - 2
-        };
         let row_has_prompt = |row: usize| {
             (0..cols.min(3)).any(|col| matches!(grid[Line(row as i32)][Column(col)].c, '❯' | '>'))
         };
@@ -827,13 +843,13 @@ impl VtEngine for AlacrittyEngine {
         // followed by Claude's prompt marker. Continue past divider text.
         let Some(top) = (0..cursor)
             .rev()
-            .find(|&top| row_has_prompt(top + 1) && row_is_rail(top))
+            .find(|&top| row_has_prompt(top + 1) && self.row_is_rail(top))
         else {
             return ClaudeComposerEvidence::Absent;
         };
         let prompt = top + 1;
 
-        if !((cursor + 1)..rows).any(row_is_rail) {
+        if !((cursor + 1)..rows).any(|row| self.row_is_rail(row)) {
             return ClaudeComposerEvidence::Absent;
         }
 
@@ -841,7 +857,7 @@ impl VtEngine for AlacrittyEngine {
         // of a stale compact composer or literal divider text inside a current
         // multiline input. Their VT cells are identical, so preserve the
         // ambiguity for a trusted Claude lifecycle event to resolve.
-        if ((prompt + 1)..=cursor).any(row_is_rail) {
+        if ((prompt + 1)..=cursor).any(|row| self.row_is_rail(row)) {
             ClaudeComposerEvidence::Ambiguous
         } else {
             ClaudeComposerEvidence::Ready
@@ -1512,6 +1528,14 @@ impl VtEngine for AlacrittyEngine {
             .unwrap_or(0)
     }
 
+    fn program_status_revision_before(&self, clock: std::time::Duration) -> Option<u64> {
+        self.program_status
+            .lock()
+            .ok()?
+            .records
+            .revision_before(clock)
+    }
+
     fn program_status_process_exited_through(&mut self, boundary: u64) {
         if let Ok(mut pending) = self.program_status.lock() {
             pending.records.clear_transient_through(boundary);
@@ -2160,11 +2184,10 @@ impl AlacrittyEngine {
                 }
             }
         }
-        for (from, to) in remap {
-            self.term.replace_graphics_anchor(from, to);
-            if to != 0 && self.gc_active {
-                self.gc_live.insert(to);
-            }
+        self.term.replace_graphics_anchors(&remap);
+        if self.gc_active {
+            self.gc_live
+                .extend(remap.into_values().filter(|to| *to != 0));
         }
     }
 
@@ -3707,6 +3730,73 @@ mod tests {
         assert_eq!(e.codex_composer_region(), None);
     }
 
+    /// Rows 17 to 23 of an 80x24 Codex 0.174.0 screen on Windows, where
+    /// ConPTY keeps the background-colour query from reaching Luvus.
+    fn codex_region_for_rows(top: &str, bottom: &str) -> Option<CodexComposerRegion> {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(80, 24, tx, budget_for_rows(80, 2_000));
+        e.advance(
+            format!(
+                "\x1b[18;1H\x1b[2m• \x1b[0mOriented.\
+                 \x1b[20;1H\x1b[38;5;244m{top}\x1b[0m\
+                 \x1b[21;1H\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\
+                 \x1b[22;1H\x1b[38;5;244m{bottom}\x1b[0m\
+                 \x1b[23;1H  mock-model low · D:\\work · Mock session\
+                 \x1b[24;1H  ← for agents · ? for shortcuts\
+                 \x1b[21;3H"
+            )
+            .as_bytes(),
+        );
+        e.codex_composer_region()
+    }
+
+    #[test]
+    fn codex_composer_region_accepts_a_box_drawn_with_rails_or_blank_rows() {
+        let rail = "─".repeat(80);
+        let region = Some(CodexComposerRegion {
+            top: 19,
+            bottom: 21,
+        });
+
+        assert_eq!(codex_region_for_rows(&rail, &rail), region);
+        assert_eq!(codex_region_for_rows("", ""), region);
+    }
+
+    #[test]
+    fn codex_composer_region_rejects_an_unproven_rail() {
+        let rail = "─".repeat(80);
+        let short = "─".repeat(77);
+        let titled = format!("─ Worked for 1m {}", "─".repeat(64));
+
+        for (top, bottom) in [
+            (rail.as_str(), ""),
+            ("", rail.as_str()),
+            (short.as_str(), rail.as_str()),
+            (rail.as_str(), short.as_str()),
+            (titled.as_str(), rail.as_str()),
+            (rail.as_str(), titled.as_str()),
+        ] {
+            assert_eq!(
+                codex_region_for_rows(top, bottom),
+                None,
+                "{top:?} {bottom:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_composer_region_rejects_a_cursor_below_its_ruled_box() {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(40, 10, tx, budget_for_rows(40, 2_000));
+        let rail = "─".repeat(40);
+        e.advance(
+            format!("{rail}\r\n› old prompt\r\n{rail}\r\nAllow this command?\r\n{rail}\x1b[4;3H")
+                .as_bytes(),
+        );
+
+        assert_eq!(e.codex_composer_region(), None);
+    }
+
     #[test]
     fn claude_composer_requires_live_input_between_solid_rails() {
         let (tx, _rx) = channel();
@@ -4993,5 +5083,85 @@ mod tests {
         let after = engine.cursor();
         assert!(!after.appearance.explicit);
         assert_eq!(after.x, before.x);
+    }
+
+    #[test]
+    fn cursor_blink_modes_do_not_replace_the_terminals_own_cursor() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut engine = open_engine(20, 5, tx, budget_for_rows(20, 20));
+        let reported = |engine: &mut super::AlacrittyEngine| {
+            engine.advance(b"\x1b[?12$p");
+            rx.try_iter()
+                .filter_map(|action| match action {
+                    crate::terminal::pty::InputAction::Bytes(bytes) => Some(bytes),
+                    _ => None,
+                })
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        // `tput cnorm` ends with this reset on many terminals.
+        engine.advance(b"\x1b[?12l\x1b[?25h");
+        assert!(!engine.cursor().appearance.explicit);
+        assert_eq!(reported(&mut engine), b"\x1b[?12;2$y");
+        engine.advance(b"\x1b[?12h");
+        assert!(!engine.cursor().appearance.explicit);
+        assert_eq!(reported(&mut engine), b"\x1b[?12;1$y");
+
+        // A style the program did ask for still follows the blink mode.
+        engine.advance(b"\x1b[6 q\x1b[?12h");
+        let cursor = engine.cursor().appearance;
+        assert!(cursor.explicit && cursor.blinking);
+        assert_eq!(cursor.shape, super::CursorShape::Beam);
+        engine.advance(b"\x1b[?12l");
+        let cursor = engine.cursor().appearance;
+        assert!(cursor.explicit && !cursor.blinking);
+        engine.advance(b"\x1b[0 q");
+        assert!(!engine.cursor().appearance.explicit);
+    }
+
+    #[test]
+    fn a_prompt_that_only_leaves_a_result_behind_reaches_the_app() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut engine = open_engine(20, 5, tx, budget_for_rows(20, 20));
+        engine.advance(b"\x1b]7501;state=done\x07");
+        let store = engine.take_pending_program_status().unwrap();
+        assert!(store.has_current_reports());
+        engine.advance(b"\x1b]133;A\x07");
+        let store = engine
+            .take_pending_program_status()
+            .expect("losing authority is a change");
+        assert!(!store.is_empty() && !store.has_current_reports());
+        engine.advance(b"\x1b]133;A\x07");
+        assert!(engine.take_pending_program_status().is_none());
+    }
+
+    #[test]
+    fn kitty_offsets_stay_inside_the_first_cell() {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(24, 8, tx, 64 * 1024);
+        e.advance(&kitty_command("c=1,r=1,C=1,X=500,Y=400"));
+        let placed = e.kitty_visible_placements(10, 20);
+        assert_eq!((placed[0].x_offset, placed[0].y_offset), (9, 19));
+    }
+
+    #[test]
+    fn many_image_rows_reflow_to_real_anchors() {
+        use alacritty_terminal::grid::GRAPHICS_TEMP_ANCHOR;
+        let (tx, _rx) = channel();
+        let mut e = open_engine(24, 8, tx, 4 * 1024 * 1024);
+        for row in 0..600 {
+            e.advance(format!("{row:0>20}").as_bytes());
+            e.advance(&kitty_command("c=1,r=1,C=1"));
+            e.advance(b"wxyz\r\n");
+        }
+        for columns in [9, 24, 13] {
+            e.resize(columns, 8);
+            let mut anchors = 0;
+            e.term.for_each_graphics_anchor(|anchor| {
+                anchors += 1;
+                assert!(anchor < GRAPHICS_TEMP_ANCHOR, "{columns} columns: {anchor}");
+            });
+            assert!(anchors >= 600, "{columns} columns kept {anchors} anchors");
+        }
     }
 }

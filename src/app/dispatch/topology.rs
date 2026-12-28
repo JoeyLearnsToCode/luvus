@@ -366,6 +366,7 @@ impl App {
         {
             let id = self.resolve_pane(p)?.ok_or_else(not_found)?;
             self.close_pane(id);
+            self.resume_close_status(&[id])?;
             Ok(json!({"type":"ok"}))
         }
     }
@@ -611,6 +612,7 @@ impl App {
                 session_id,
             });
             status.force_detect = true;
+            self.note_automation_run_session(id);
 
             if let Some(mut report) = usage {
                 if !self.config.mission_pricing.is_empty() {
@@ -1078,7 +1080,19 @@ impl App {
         let _ = (method, p);
         {
             let i = self.optional_socket_workspace(p)?.unwrap_or(self.active_ws);
+            let ids = self
+                .workspaces
+                .get(i)
+                .map(|workspace| {
+                    workspace
+                        .tabs
+                        .iter()
+                        .flat_map(|tab| tab.layout.leaves())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             self.close_workspace(i);
+            self.resume_close_status(&ids)?;
             Ok(json!({"type":"ok"}))
         }
     }
@@ -1247,7 +1261,14 @@ impl App {
             let i = self
                 .optional_socket_tab(self.active_ws, p, "tab", "tab_id")?
                 .unwrap_or(self.ws().active_tab);
+            let ids = self
+                .workspaces
+                .get(self.active_ws)
+                .and_then(|workspace| workspace.tabs.get(i))
+                .map(|tab| tab.layout.leaves())
+                .unwrap_or_default();
             self.close_tab(i);
+            self.resume_close_status(&ids)?;
             Ok(json!({"type":"ok"}))
         }
     }

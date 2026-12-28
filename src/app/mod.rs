@@ -21,7 +21,9 @@ use crate::layout::{Axis, Dir, TileLayout};
 use crate::module::context::Target;
 use crate::persist::{self, SessionSnapshot};
 use crate::terminal::pty::Pane;
+
 use crate::ui::theme::{State, Theme};
+use program_resume::{CloseAction, ResumeJob, ResumeSave};
 
 mod automation;
 mod automation_persistence;
@@ -31,6 +33,7 @@ mod board;
 mod commander_tests;
 mod config_persistence;
 mod cwd;
+mod program_resume;
 pub use board::{
     agent_choices, automation_agent_choices, automation_agent_choices_for,
     automation_agent_supports, task_agent_choices, TaskRetryResult,
@@ -276,6 +279,21 @@ pub struct ModuleDock {
 pub(crate) struct AgentRowTitle {
     pub(crate) owner: Option<String>,
     pub(crate) text: String,
+}
+
+#[derive(Default)]
+struct AgentTitleChanges {
+    panes: HashSet<PaneId>,
+    sessions: HashMap<String, HashSet<String>>,
+}
+
+impl AgentTitleChanges {
+    fn session(&mut self, agent: &str, session_id: &str) {
+        self.sessions
+            .entry(agent.to_owned())
+            .or_default()
+            .insert(session_id.to_owned());
+    }
 }
 
 pub(crate) const MAX_AGENT_ROW_TITLE_BYTES: usize = 256;
@@ -1273,6 +1291,14 @@ pub struct WsRename {
 /// with the CLI so local validation and the socket mutation agree.
 pub(crate) const WS_NAME_MAX: usize = 40;
 const MAX_CLOSED_WORKSPACE_PATHS: usize = 128;
+
+pub(crate) fn remember_closed_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    paths.retain(|closed| !crate::platform::same_path(closed, &path));
+    if paths.len() >= MAX_CLOSED_WORKSPACE_PATHS {
+        paths.remove(0);
+    }
+    paths.push(path);
+}
 const FOCUS_HISTORY_LIMIT: usize = 64;
 
 /// Why workspace metadata could not be changed.
@@ -1892,7 +1918,7 @@ pub struct Workspace {
 
 /// A native agent session reported by an integration hook (M6), used to resume
 /// the agent after a restart (e.g. `claude --resume <id>`).
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AgentSession {
     pub agent: String,
     pub session_id: String,
@@ -1989,6 +2015,7 @@ pub struct PaneStatus {
     program_status_exit_boundary: Option<u64>,
     program_status_completed_through: u64,
     program_status_presentation_changed: bool,
+    program_status_authority: bool,
 }
 
 impl PaneStatus {
@@ -2001,12 +2028,13 @@ impl PaneStatus {
         if let Some(previous) = self.program_status.as_ref() {
             store.preserve_done_reads(previous);
         }
-        let presentation_changed = self
-            .program_status
-            .as_ref()
-            .map_or(!store.is_empty(), |previous| {
-                !store.same_presentation(previous)
-            });
+        let presentation_changed =
+            self.program_status
+                .as_ref()
+                .map_or(!store.is_empty(), |previous| {
+                    !store.same_presentation(previous)
+                        || store.has_current_reports() != previous.has_current_reports()
+                });
         self.program_status_presentation_changed |= presentation_changed;
         self.program_status = (!store.is_empty()).then_some(store);
         if self.program_status.is_none() {
@@ -2061,6 +2089,7 @@ impl PaneStatus {
             program_status_exit_boundary: None,
             program_status_completed_through: 0,
             program_status_presentation_changed: false,
+            program_status_authority: false,
         }
     }
 }
@@ -2421,6 +2450,7 @@ pub const WORKTREE_REMOVE_PENDING: &str = "__worktree_remove_pending__";
 #[derive(Debug)]
 pub(crate) enum WorktreeRemoveError {
     InUse(WorktreeRemoveBlockers),
+    PersistFailed,
     Git(String),
 }
 
@@ -2428,6 +2458,7 @@ impl WorktreeRemoveError {
     pub(crate) fn into_dispatch(self) -> (String, String) {
         match self {
             Self::InUse(blockers) => ("worktree_in_use".into(), blockers.message()),
+            Self::PersistFailed => ("persist_failed".into(), self.to_string()),
             Self::Git(message) => ("git_error".into(), message),
         }
     }
@@ -2437,6 +2468,9 @@ impl std::fmt::Display for WorktreeRemoveError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InUse(blockers) => formatter.write_str(&blockers.message()),
+            Self::PersistFailed => {
+                formatter.write_str("could not save session before removing worktree")
+            }
             Self::Git(message) => formatter.write_str(message),
         }
     }
@@ -2673,6 +2707,30 @@ pub struct App {
     /// Panes started as scheduled automation workers. They restore as plain
     /// shells: the headless run's native session is never saved for resume.
     pub(crate) automation_worker_panes: HashSet<PaneId>,
+    /// Scheduled worker panes seen without an agent after their run ended. The
+    /// next agent there was started by the user and ends the worker mark.
+    /// Holds the session that run had reported.
+    automation_worker_ended: HashMap<PaneId, Option<AgentSession>>,
+    /// Sessions of the worker panes when the running process scan started.
+    automation_scan_sessions: HashMap<PaneId, Option<AgentSession>>,
+    /// The session each scheduled run last reported while it was running.
+    automation_run_sessions: HashMap<PaneId, AgentSession>,
+    /// Former worker panes whose agent the user started, with the run's
+    /// session. Only a session that agent reports itself is saved for them.
+    pub(crate) automation_reused_panes: HashMap<PaneId, Option<AgentSession>>,
+    /// Start of the oldest process below a pane root, from the scan being
+    /// applied. See [`crate::event::ProcScan::child_started`].
+    proc_child_started: HashMap<u32, Option<Duration>>,
+    resume_watches: HashSet<PaneId>,
+    resume_jobs: HashMap<PaneId, ResumeJob>,
+    resume_saves: Vec<ResumeSave>,
+    /// Panes whose restart hints a saved worktree removal retired while the
+    /// removal still waits on its provider. Saves leave them out until the
+    /// removal finishes, so a closed program cannot return in the meantime.
+    resume_removal_hold: HashSet<PaneId>,
+    /// POSIX native-agent text to type only if a deferred OSC program fails
+    /// to spawn. A successful program launch drops it without sending.
+    pending_native_resume: HashMap<PaneId, String>,
     /// Last terminal content revision announced to backend observers. PTY
     /// readers coalesce wakeups, so the re-arm boundary may need to publish a
     /// newer trailing revision without duplicating the first wake's event.
@@ -3533,6 +3591,30 @@ fn child_appearance(
     crate::terminal::appearance::PaneAppearance::resolve(theme.mantle, declared, probed)
 }
 
+/// Result of publishing a title from one program-status and OSC 0/2 snapshot.
+pub(crate) struct ConsistentTitleSync {
+    pub presentation_changed: bool,
+    /// The title subscribers and the sidebar actually show changed. A spinner
+    /// frame that strips to the same text does not set this.
+    pub displayed_title_changed: bool,
+}
+
+fn displayed_agent_title(title: String) -> Option<String> {
+    let title = title
+        .chars()
+        .take(160)
+        .map(|character| {
+            if character.is_whitespace() || character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let title = title.trim();
+    (!title.is_empty()).then(|| title.to_string())
+}
+
 impl App {
     pub fn new(cols: u16, rows: u16, app_tx: Sender<AppEvent>) -> Result<App> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -3547,6 +3629,7 @@ impl App {
         crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
         let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
         crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
+        crate::terminal::program_resume::set_enabled(config.session.program_resume);
         let config_baseline = config.clone();
         let files_show_hidden = config.layout.files_show_hidden;
         let agents_active_only = config.agents_active_only;
@@ -3603,6 +3686,16 @@ impl App {
             backend_labels: HashMap::new(),
             backend_non_restorable: HashSet::new(),
             automation_worker_panes: HashSet::new(),
+            automation_worker_ended: HashMap::new(),
+            automation_scan_sessions: HashMap::new(),
+            automation_run_sessions: HashMap::new(),
+            automation_reused_panes: HashMap::new(),
+            proc_child_started: HashMap::new(),
+            resume_watches: HashSet::new(),
+            resume_jobs: HashMap::new(),
+            resume_saves: Vec::new(),
+            resume_removal_hold: HashSet::new(),
+            pending_native_resume: HashMap::new(),
             backend_published_revisions: HashMap::new(),
             backend_revision_waits: HashMap::new(),
             last_backend_wait_scan: Instant::now(),
@@ -4017,11 +4110,11 @@ impl App {
         crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
         let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
         crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
+        crate::terminal::program_resume::set_enabled(config.session.program_resume);
         // Opting out must also reject content written by an older run. Mark the
         // restored app for an immediate save so the on-disk snapshot is scrubbed
         // while layout and native agent resume metadata remain intact.
-        let discarded_pane_screens =
-            !config.session.persist_pane_screen && snap.discard_pane_screens();
+        let mut scrub_snapshot = !config.session.persist_pane_screen && snap.discard_pane_screens();
         let config_baseline = config.clone();
         let files_show_hidden = config.layout.files_show_hidden;
         let agents_active_only = config.agents_active_only;
@@ -4043,6 +4136,8 @@ impl App {
         let mut restored_names: Vec<(String, PaneId)> = Vec::new();
         let mut restored_backend_labels: Vec<(PaneId, String)> = Vec::new();
         let mut automation_worker_panes = HashSet::new();
+        let mut pending_native_resume = HashMap::new();
+        let mut resume_watches = HashSet::new();
         let mut workspaces = Vec::new();
         for ws in snap.workspaces {
             let mut tabs = Vec::new();
@@ -4202,14 +4297,27 @@ impl App {
                     // Resume the native agent session captured at save time (a
                     // precise hook report, or one discovered from the agent's
                     // on-disk store keyed by cwd — see `persist::snapshot`).
-                    // PowerShell can start directly on the resume command.
-                    // POSIX and unrecognised shells start normally and receive
-                    // it through the PTY after interactive profile setup.
+                    // PowerShell and supported POSIX shells start the
+                    // resumed command after their own startup files. Nothing
+                    // is typed into the PTY before the shell is ready.
                     // Re-apply the launch flags captured at save time (docs/62),
                     // unless Settings → General turns that off.
                     // A scheduled worker never resumes, even from a snapshot
                     // that still names a session for it.
                     let agent_session = ps.agent_session.as_ref().filter(|_| !ps.automation_worker);
+                    // A usable OSC 7577 launch replaces guessed agent or shell
+                    // resume. A hint that cannot be launched leaves the native
+                    // agent session in place.
+                    let program_record = ps
+                        .program_resume
+                        .as_ref()
+                        .filter(|_| config.session.program_resume && !ps.automation_worker);
+                    let program_launch = program_record.and_then(|record| {
+                        crate::terminal::program_resume::launch_plan(record, &ps.cwd)
+                    });
+                    // Keep the native session available even when an OSC plan
+                    // exists. It is the fallback if that program fails to spawn,
+                    // and it stays unused when the program starts.
                     let resume = agent_session.and_then(|(agent, sid)| {
                         crate::agent::resume_for(
                             agent,
@@ -4222,6 +4330,7 @@ impl App {
                     let resume_argv = resume.as_deref().and_then(|r| {
                         crate::platform::shell_run_then_interactive(&shell, r.trim())
                     });
+                    let mut program_started = false;
                     // A module pane re-runs its entrypoint if the module is still
                     // installed + runnable; otherwise it falls back to a shell.
                     let restored = ps.module.as_ref().and_then(|(mid, ep)| {
@@ -4253,7 +4362,8 @@ impl App {
                             let Some((cwd, fallback_cwds)) = cwd_candidates.split_first() else {
                                 continue;
                             };
-                            let pane = match &resume_argv {
+
+                            let spawn_native_or_shell = |screen: Option<&str>| match &resume_argv {
                                 Some(argv) => Pane::spawn_shell_with_deferred(
                                     id,
                                     80,
@@ -4261,9 +4371,13 @@ impl App {
                                     cwd.clone(),
                                     fallback_cwds,
                                     app_tx.clone(),
-                                    ps.screen.as_deref(),
+                                    screen,
                                     &shell,
                                     argv,
+                                    &[],
+                                    Vec::new(),
+                                    None,
+                                    None,
                                     history_budget_bytes,
                                     pane_appearance,
                                 )
@@ -4275,19 +4389,83 @@ impl App {
                                     cwd.clone(),
                                     fallback_cwds,
                                     app_tx.clone(),
-                                    ps.screen.as_deref(),
+                                    screen,
                                     &shell,
                                     history_budget_bytes,
                                     pane_appearance,
                                 )),
                             };
-                            let Some(pane) = pane else {
+                            let program = program_launch.as_ref().and_then(|launch| {
+                                use crate::terminal::program_resume::{
+                                    foreground_resume, ResumeLaunchMode,
+                                };
+                                let pane = match &launch.mode {
+                                    ResumeLaunchMode::Direct(argv) => Pane::spawn_program_deferred(
+                                        id,
+                                        80,
+                                        24,
+                                        launch.cwd.clone(),
+                                        &cwd_candidates,
+                                        app_tx.clone(),
+                                        ps.screen.as_deref(),
+                                        argv,
+                                        Some(&shell),
+                                        resume_argv.as_deref(),
+                                        history_budget_bytes,
+                                        pane_appearance,
+                                    )
+                                    .ok()?,
+                                    ResumeLaunchMode::Shell(argv) => {
+                                        let prepared = foreground_resume(
+                                            &shell,
+                                            argv,
+                                            &launch.cwd,
+                                            resume.as_deref().map(|text| (text, cwd.as_path())),
+                                        )?;
+                                        let pane = Pane::spawn_shell_with_deferred(
+                                            id,
+                                            80,
+                                            24,
+                                            launch.cwd.clone(),
+                                            &[],
+                                            app_tx.clone(),
+                                            ps.screen.as_deref(),
+                                            &shell,
+                                            &prepared.argv,
+                                            &prepared.extra_env,
+                                            prepared.cleanup,
+                                            Some(&cwd_candidates),
+                                            resume_argv.as_deref(),
+                                            history_budget_bytes,
+                                            pane_appearance,
+                                        )
+                                        .ok()?;
+                                        pane.resume()
+                                            .lock()
+                                            .ok()?
+                                            .track_foreground_marker(prepared.live_path);
+                                        pane
+                                    }
+                                };
+                                pane.resume()
+                                    .lock()
+                                    .ok()?
+                                    .install_private(program_record?.clone());
+                                Some(pane)
+                            });
+                            program_started = program.is_some();
+                            if program_started {
+                                resume_watches.insert(id);
+                            }
+                            let Some(pane) =
+                                program.or_else(|| spawn_native_or_shell(ps.screen.as_deref()))
+                            else {
                                 continue;
                             };
                             (pane, None)
                         }
                     };
-                    let direct_resume = resume_argv.is_some() && module_rec.is_none();
+
                     if let Some(rec) = module_rec {
                         module_panes.insert(id, rec);
                     }
@@ -4299,10 +4477,21 @@ impl App {
                             agent: agent.clone(),
                             session_id: sid.clone(),
                         });
-                        if !direct_resume {
-                            if let Some(r) = &resume {
-                                pane.send(r.as_bytes());
+                        if resume_argv.is_none() && !module_panes.contains_key(&id) {
+                            if let Some(text) = resume {
+                                if program_started {
+                                    pending_native_resume.insert(id, text);
+                                } else {
+                                    pane.send(text.as_bytes());
+                                }
                             }
+                        }
+                    }
+                    if ps.program_resume.is_some() {
+                        // Even a disabled or unusable hint may still be on disk.
+                        scrub_snapshot |= !program_started;
+                        if let Ok(mut resume) = pane.resume().lock() {
+                            resume.may_be_saved = true;
                         }
                     }
                     panes.insert(id, pane);
@@ -4399,6 +4588,16 @@ impl App {
             backend_labels,
             backend_non_restorable: HashSet::new(),
             automation_worker_panes,
+            automation_worker_ended: HashMap::new(),
+            automation_scan_sessions: HashMap::new(),
+            automation_run_sessions: HashMap::new(),
+            automation_reused_panes: HashMap::new(),
+            proc_child_started: HashMap::new(),
+            resume_watches,
+            resume_jobs: HashMap::new(),
+            resume_saves: Vec::new(),
+            resume_removal_hold: HashSet::new(),
+            pending_native_resume,
             backend_published_revisions: HashMap::new(),
             backend_revision_waits: HashMap::new(),
             last_backend_wait_scan: Instant::now(),
@@ -4494,7 +4693,7 @@ impl App {
             zoomed: false,
             should_quit: false,
             server_mode: false,
-            session_dirty: discarded_pane_screens,
+            session_dirty: scrub_snapshot,
             events: api::new_bus(),
             orch: crate::orch::OrchState::load(),
             task_gates_inflight: HashMap::new(),
@@ -4547,7 +4746,7 @@ impl App {
             named_session_close_rect: None,
             named_session_row_rects: Vec::new(),
             named_session_generation: 0,
-            persist_session_now: discarded_pane_screens,
+            persist_session_now: scrub_snapshot,
             force_redraw: false,
             pending_notify: Vec::new(),
             pending_sound: None,
@@ -5120,7 +5319,7 @@ impl App {
                     let program = include_program_reporters && self.is_status_reporter_pane(pane);
                     if visible && (recognized || program) {
                         live.push(pane);
-                    } else if recognized && status.state == State::Blocked {
+                    } else if (recognized || program) && status.state == State::Blocked {
                         blocked_elsewhere.push(pane);
                     }
                 }
@@ -5738,23 +5937,34 @@ impl App {
     /// owe one more render for the tail of a burst. Non-short-circuiting `|`:
     /// every flag must be consumed.
     pub fn rearm_pty_notify(&mut self) -> bool {
-        let mut changed = Vec::new();
+        let mut output = Vec::new();
+        let mut resume_ids = Vec::new();
         for (id, pane) in &self.panes {
-            if !pane.take_data_pending() {
+            let data = pane.take_data_pending();
+            let resume = pane.take_resume_pending();
+            if !data && !resume {
                 continue;
             }
-            changed.push(*id);
-            if let Some(store) = pane.take_pending_program_status() {
-                if let Some(status) = self.status.get_mut(id) {
-                    status.sync_program_status(store, &self.manifests);
-                    self.detection_dirty.insert(*id);
+            if data {
+                output.push(*id);
+                if let Some(store) = pane.take_pending_program_status() {
+                    if let Some(status) = self.status.get_mut(id) {
+                        status.sync_program_status(store, &self.manifests);
+                        self.detection_dirty.insert(*id);
+                    }
                 }
             }
+            if resume {
+                resume_ids.push(*id);
+            }
         }
-        for id in &changed {
+        for id in output.iter().chain(resume_ids.iter()) {
+            self.collect_program_resume(*id);
+        }
+        for id in &output {
             self.request_program_status_cleanup_scan(*id);
         }
-        !changed.is_empty()
+        !output.is_empty()
     }
 
     /// Detached servers scan processes only on demand. An interrupted OSC 7501
@@ -5797,67 +6007,99 @@ impl App {
         let mut visible = false;
         let mut background = false;
         let mut title_changed = false;
-        let mut changed = Vec::new();
-        let mut status_events = Vec::new();
-        for (id, pane) in &self.panes {
-            // Clear the wake flag before taking metadata. A reader that races
+        let mut pending = Vec::new();
+        let mut resumed = Vec::new();
+        for (&id, pane) in &self.panes {
+            // Clear the wake flags before taking metadata. A reader that races
             // after this boundary will send a fresh wake rather than park a
             // final report behind an already-consumed notification.
-            if !pane.take_data_pending() {
-                continue;
+            let data = pane.take_data_pending();
+            let resume = pane.take_resume_pending();
+            if data {
+                let hidden = !layout.is_some_and(|layout| layout.contains(id));
+                visible |= !hidden;
+                background |= hidden;
+                pending.push((id, hidden));
             }
-            if let Some(store) = pane.take_pending_program_status() {
-                status_events.push((*id, store));
-            }
-            changed.push(*id);
-            if layout.is_some_and(|layout| layout.contains(*id)) {
-                visible = true;
-            } else {
-                background = true;
-                title_changed |= self.hidden_title_changed(*id);
+            if data || resume {
+                resumed.push(id);
             }
         }
-        for (id, store) in status_events {
-            // Hidden-pane sidebar rows only need a repaint when the summary
-            // they draw changed; a repeated progress report does not.
-            title_changed |= self.sync_program_status(id, store);
+        for &(id, hidden) in &pending {
+            let sync = self.sync_consistent_program_title(id);
+            title_changed |= sync.presentation_changed
+                || (hidden && self.config.layout.agent_title && sync.displayed_title_changed);
         }
         // A reader can append more bytes while its wake flag is already set.
         // Publish at the re-arm boundary so backend observers receive that
         // final revision even when no later command produces another wake.
-        for id in changed {
+        for id in resumed {
+            self.collect_program_resume(id);
+        }
+        for (id, _) in pending {
             self.request_program_status_cleanup_scan(id);
+            // Include any trailing revision coalesced behind the original wake.
             self.backend_output_changed(id);
         }
         (visible, background, title_changed)
     }
 
-    pub(crate) fn hidden_title_changed(&self, id: PaneId) -> bool {
-        let changed = self.agent_session_title_changed(id);
-        self.config.layout.agent_title && changed
+    /// Apply a pending OSC 7501 store and publish the title resolved from the
+    /// OSC 0/2 text captured in the same snapshot.
+    pub(crate) fn sync_consistent_program_title(&mut self, id: PaneId) -> ConsistentTitleSync {
+        self.sync_program_title(id, false)
     }
 
-    /// Report whether an agent's OSC title generation moved, and announce
-    /// `agent.title_changed` only when the displayed title actually changed.
-    /// Agents such as Claude Code animate a spinner in front of their title
-    /// many times a second; the displayed title drops that icon, so those
-    /// frames must not flood subscribers with identical events.
-    pub(crate) fn agent_session_title_changed(&self, id: PaneId) -> bool {
+    /// Identity, authority or acknowledgement can change the selected title
+    /// without any new terminal output. Resolve it even on a quiet generation.
+    pub(crate) fn publish_agent_session_title_if_changed(&mut self, id: PaneId) -> bool {
+        self.sync_program_title(id, true).displayed_title_changed
+    }
+
+    fn sync_program_title(&mut self, id: PaneId, force: bool) -> ConsistentTitleSync {
+        let snapshot = self
+            .panes
+            .get(&id)
+            .map(|pane| pane.take_title_snapshot(self.is_agent_pane(id), force))
+            .unwrap_or_default();
+        let presentation_changed = snapshot
+            .pending_status
+            .is_some_and(|store| self.apply_program_status(id, store));
+        let displayed_title_changed = (force
+            || presentation_changed
+            || snapshot.title_generation_changed)
+            && self
+                .publish_agent_session_title_with_terminal(id, snapshot.terminal_title.as_deref());
+        ConsistentTitleSync {
+            presentation_changed,
+            displayed_title_changed,
+        }
+    }
+
+    fn publish_agent_session_title_with_terminal(
+        &self,
+        id: PaneId,
+        terminal_title: Option<&str>,
+    ) -> bool {
         let Some(pane) = self.panes.get(&id) else {
             return false;
         };
-        if !self.is_agent_pane(id) || !pane.take_title_change() {
+        if !self.is_agent_pane(id) {
+            pane.note_published_title(&None);
             return false;
         }
-        let title = self.agent_session_title(id);
+        let title = self
+            .pane_title_with_terminal(id, terminal_title)
+            .and_then(displayed_agent_title);
         if pane.note_published_title(&title) {
             crate::ipc::api::publish_event(
                 &self.events,
                 "agent.title_changed",
                 json!({"pane": id.0.to_string(), "title": title}),
             );
+            return true;
         }
-        true
+        false
     }
 
     /// The live agent session title every public projection shares: the
@@ -5869,21 +6111,7 @@ impl App {
         self.is_agent_pane(id)
             .then(|| self.pane_title(id))
             .flatten()
-            .and_then(|title| {
-                let title = title
-                    .chars()
-                    .take(160)
-                    .map(|character| {
-                        if character.is_whitespace() || character.is_control() {
-                            ' '
-                        } else {
-                            character
-                        }
-                    })
-                    .collect::<String>();
-                let title = title.trim();
-                (!title.is_empty()).then(|| title.to_string())
-            })
+            .and_then(displayed_agent_title)
     }
 
     /// Whether any PTY reader is currently coalescing an output notification.
@@ -6647,12 +6875,7 @@ impl App {
     }
 
     fn remember_closed_workspace_path(&mut self, path: PathBuf) {
-        self.closed_workspace_paths
-            .retain(|closed| !crate::platform::same_path(closed, &path));
-        if self.closed_workspace_paths.len() >= MAX_CLOSED_WORKSPACE_PATHS {
-            self.closed_workspace_paths.remove(0);
-        }
-        self.closed_workspace_paths.push(path);
+        remember_closed_path(&mut self.closed_workspace_paths, path);
         self.session_dirty = true;
         self.persist_session_now = true;
     }
@@ -6854,6 +7077,29 @@ impl App {
             ));
         }
         let branch = linked_worktree_branch(repo, path)?;
+        let mut ids: HashSet<_> = self
+            .workspaces
+            .iter()
+            .filter(|ws| ownership.contains(&ws.cwd))
+            .flat_map(|ws| &ws.tabs)
+            .flat_map(|tab| tab.layout.leaves())
+            .collect();
+        ids.extend(
+            self.panes
+                .iter()
+                .filter(|(_, pane)| ownership.contains(&pane.cwd))
+                .map(|(&id, _)| id),
+        );
+        if !ids.is_empty() {
+            let identity = crate::platform::directory_identity(path)
+                .ok_or("worktree identity unavailable".to_string())?;
+            if !self.close_or_save(
+                ids.into_iter().collect(),
+                CloseAction::RemoveWorktree(path.to_path_buf(), identity),
+            ) {
+                return Err(WorktreeRemoveError::PersistFailed);
+            }
+        }
         if let Some(job) = crate::worktree::module_remove_job(
             &self.config.worktree,
             &self.modules,
@@ -7020,12 +7266,14 @@ impl App {
     /// Reconcile application ownership after Git or a provider has removed the
     /// checkout. Panes may be anchored elsewhere while their cwd is inside it.
     fn finish_explicit_worktree_remove(&mut self, ownership: WorktreeRemoveOwnership) {
-        while let Some(index) = self
+        let targets: Vec<_> = self
             .workspaces
             .iter()
-            .position(|workspace| ownership.contains(&workspace.cwd))
-        {
-            self.close_workspace(index);
+            .filter(|ws| ownership.contains(&ws.cwd))
+            .map(|ws| ws.id.clone())
+            .collect();
+        for id in targets {
+            self.close_workspace_when_saved(id, true, None);
         }
         let panes = self
             .panes
@@ -7034,7 +7282,7 @@ impl App {
             .map(|(pane, _)| *pane)
             .collect::<Vec<_>>();
         for pane in panes {
-            if self.panes.contains_key(&pane) {
+            if !self.resume_retirement_waiting(pane) && self.panes.contains_key(&pane) {
                 self.close_pane(pane);
             }
         }
@@ -7158,6 +7406,9 @@ impl App {
                         Ok(())
                     });
                     let changed = finish(app, result);
+                    // Success closed the held panes; failure keeps them, and
+                    // their hints may be saved again as after a Git failure.
+                    app.release_resume_removal_hold();
                     app.start_pending_automation_runs(crate::automation::unix_now());
                     changed
                 })
@@ -7929,11 +8180,7 @@ impl App {
                         Err(error.to_string()),
                     );
                 } else {
-                    if let Some(index) = self.workspaces.iter().position(|ws| ws.id == workspace_id)
-                    {
-                        self.close_workspace(index);
-                    }
-                    let _ = start.send(());
+                    self.close_workspace_when_saved(workspace_id, true, Some(start));
                 }
             }
             Ok(None) => {
@@ -7972,11 +8219,7 @@ impl App {
                         Err(error.to_string()),
                     );
                 } else {
-                    if let Some(index) = self.workspaces.iter().position(|ws| ws.id == workspace_id)
-                    {
-                        self.close_workspace(index);
-                    }
-                    let _ = start.send(());
+                    self.close_workspace_when_saved(workspace_id, true, Some(start));
                 }
             }
             Err(error) => {
@@ -9683,6 +9926,7 @@ impl App {
             self.proc_scan_failure_retries = 0;
         }
         let mut lifecycle_changed = false;
+        let child_started = std::mem::take(&mut self.proc_child_started);
         for (id, cmds) in &next {
             // A successful Unix scan includes at least the pane's shell. Empty
             // means the process table could not see this root, so it is not
@@ -9690,6 +9934,8 @@ impl App {
             if cmds.is_empty() {
                 continue;
             }
+            self.drop_reports_older_than_agent(*id, cmds, &child_started);
+            lifecycle_changed |= self.note_automation_worker_processes(*id, cmds);
             let base = self
                 .panes
                 .get(id)
@@ -9779,6 +10025,9 @@ impl App {
             st.agent_absent_scans = 0;
             st.agent = self.manifests.agent_in_processes(cmds).unwrap_or(base);
             if let Some(pane) = self.panes.get(id) {
+                if !self.manifests.is_agent(&st.agent) && st.agent_report.is_none() {
+                    pane.note_published_title(&None);
+                }
                 pane.program_status_process_exited_through(
                     st.program_status_exit_boundary.take().unwrap_or(0),
                 );
@@ -9801,6 +10050,53 @@ impl App {
             self.session_dirty = true;
         }
         lifecycle_changed
+    }
+
+    /// An agent started from a shell cannot own a report that was already there
+    /// before it, and neither can anything else still running in the pane when
+    /// every process is newer than the report. The program that sent it exited
+    /// without clearing it, so it must not decide the agent's state.
+    fn drop_reports_older_than_agent(
+        &mut self,
+        id: PaneId,
+        cmds: &[String],
+        child_started: &HashMap<u32, Option<Duration>>,
+    ) {
+        let (Some(pane), Some(st)) = (self.panes.get(&id), self.status.get_mut(&id)) else {
+            return;
+        };
+        if !st
+            .program_status
+            .as_ref()
+            .is_some_and(|store| store.has_current_reports())
+            || !detect::is_shell_command(&cmds[0])
+            || self.manifests.agent_in_processes(cmds).is_none()
+        {
+            return;
+        }
+        let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+        if root == 0 {
+            return;
+        }
+        let started = match child_started.get(&root) {
+            Some(Some(started)) => *started,
+            Some(None) => return,
+            None => {
+                // This scan began before the report was known. Ask for one
+                // that also reads start times.
+                self.proc_scan_requested = true;
+                self.proc_scan_failure_retries = dispatch::PROC_SCAN_FAILURE_RETRIES;
+                return;
+            }
+        };
+        let Some(boundary) = pane.program_status_revision_before(started) else {
+            return;
+        };
+        pane.program_status_process_exited_through(boundary);
+        if let Some(store) = pane.take_pending_program_status() {
+            st.sync_program_status(store, &self.manifests);
+        }
+        self.detection_dirty.insert(id);
     }
 
     /// Fold a finished session scan into the sidebar list. Returns whether the
@@ -9853,20 +10149,53 @@ impl App {
     }
 
     pub(crate) fn clear_agent_row_titles_for_owner(&mut self, owner: &str) -> bool {
-        let pane_count = self.agent_title_panes.len();
-        self.agent_title_panes
-            .retain(|_, title| title.owner.as_deref() != Some(owner));
-        let session_count = agent_session_title_count(&self.agent_title_sessions);
-        self.agent_title_sessions.retain(|_, sessions| {
-            sessions.retain(|_, title| title.owner.as_deref() != Some(owner));
+        let mut changes = AgentTitleChanges::default();
+        self.agent_title_panes.retain(|&id, title| {
+            let remove = title.owner.as_deref() == Some(owner);
+            if remove {
+                changes.panes.insert(id);
+            }
+            !remove
+        });
+        self.agent_title_sessions.retain(|agent, sessions| {
+            sessions.retain(|session_id, title| {
+                let remove = title.owner.as_deref() == Some(owner);
+                if remove {
+                    changes.session(agent, session_id);
+                }
+                !remove
+            });
             !sessions.is_empty()
         });
-        let changed = pane_count != self.agent_title_panes.len()
-            || session_count != agent_session_title_count(&self.agent_title_sessions);
-        if changed {
-            crate::ipc::api::publish_event(&self.events, "agent.title_changed", json!({}));
+        self.publish_agent_row_title_changes(changes)
+    }
+
+    /// Module events ask clients to refresh the snapshot. Only update caches
+    /// for affected panes, or an unrelated edit can swallow a pending OSC event.
+    fn publish_agent_row_title_changes(&self, mut changes: AgentTitleChanges) -> bool {
+        if changes.panes.is_empty() && changes.sessions.is_empty() {
+            return false;
         }
-        changed
+        if !changes.sessions.is_empty() {
+            for (&id, status) in &self.status {
+                let Some(session) = &status.agent_session else {
+                    continue;
+                };
+                if crate::agent::canonical_builtin(&session.agent)
+                    .and_then(|agent| changes.sessions.get(agent))
+                    .is_some_and(|ids| ids.contains(&session.session_id))
+                {
+                    changes.panes.insert(id);
+                }
+            }
+        }
+        for id in changes.panes {
+            if let Some(pane) = self.panes.get(&id) {
+                pane.note_published_title(&self.agent_session_title(id));
+            }
+        }
+        crate::ipc::api::publish_event(&self.events, "agent.title_changed", json!({}));
+        true
     }
 
     pub(crate) fn agent_row_title_for_session(
@@ -10527,8 +10856,9 @@ impl App {
         if let Some(pane) = self.panes.get(&id) {
             pane.program_status_process_exited();
         }
+        // Natural exit is irreversible. Keep the exit cause even if the writer is busy.
         self.finalizing_pty_exit = Some(id);
-        self.close_pane(id);
+        self.commit_close_pane(id);
         self.finalizing_pty_exit = None;
     }
 
@@ -10570,7 +10900,10 @@ impl App {
         self.backend_terminal_index.retain(|_, pane| *pane != id);
         self.backend_labels.remove(&id);
         self.backend_non_restorable.remove(&id);
-        self.automation_worker_panes.remove(&id);
+        self.forget_automation_worker(id);
+        self.resume_jobs.remove(&id);
+        self.resume_watches.remove(&id);
+        self.pending_native_resume.remove(&id);
         self.backend_published_revisions.remove(&id);
         self.agent_title_panes.remove(&id);
         self.cancel_backend_revision_waits(id);
@@ -10646,7 +10979,16 @@ impl App {
         self.orch_unbind_pane(id.0);
     }
 
-    fn close_pane(&mut self, id: PaneId) {
+    fn pane_holds_resume_hint(&self, id: PaneId) -> bool {
+        self.panes.get(&id).is_some_and(|pane| {
+            pane.resume()
+                .lock()
+                .ok()
+                .is_some_and(|resume| resume.command().is_some())
+        })
+    }
+
+    fn commit_close_pane(&mut self, id: PaneId) {
         self.focus_history_back.retain(|pane| *pane != id);
         self.focus_history_forward.retain(|pane| *pane != id);
         crate::orch::worker::discard(id);
@@ -10685,9 +11027,13 @@ impl App {
             "active-agent automation target pane closed",
             crate::automation::unix_now(),
         );
+        let resume_scrub = self.pane_holds_resume_hint(id);
         self.drop_leaf_runtime(id);
         self.release_leaf_ownership(id);
         self.session_dirty = true;
+        if resume_scrub {
+            self.persist_session_now = true;
+        }
         if let Some((workspace, tab)) = owner {
             let tab_is_empty = self.workspaces[workspace].tabs[tab].layout.remove(id);
             if tab_is_empty {
@@ -10802,8 +11148,52 @@ impl App {
     }
 
     fn close_workspace_with_suppression(&mut self, index: usize, suppress_reopen: bool) {
-        if index >= self.workspaces.len() {
+        let Some(ws) = self.workspaces.get(index) else {
             return;
+        };
+        self.close_workspace_when_saved(ws.id.clone(), suppress_reopen, None);
+    }
+
+    fn close_workspace_when_saved(
+        &mut self,
+        id: String,
+        suppress_reopen: bool,
+        start: Option<Sender<()>>,
+    ) {
+        let Some(ws) = self.workspaces.iter().find(|ws| ws.id == id) else {
+            return;
+        };
+        let panes = ws.tabs.iter().flat_map(|tab| tab.layout.leaves()).collect();
+        self.close_or_save(
+            panes,
+            CloseAction::Workspace {
+                id,
+                suppress_reopen,
+                start,
+            },
+        );
+    }
+
+    fn commit_close_workspace(
+        &mut self,
+        workspace_id: &str,
+        suppress_reopen: bool,
+        ids: &[PaneId],
+    ) {
+        let Some(index) = self
+            .workspaces
+            .iter()
+            .position(|workspace| workspace.id == workspace_id)
+        else {
+            return self.close_original_panes(ids);
+        };
+        let leaves: Vec<_> = self.workspaces[index]
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.layout.leaves())
+            .collect();
+        if !same_leaves(ids, &leaves) {
+            return self.close_original_panes(ids);
         }
         let closed_workspace_id = self.workspaces[index].id.clone();
         let closed_root = self.workspaces[index].cwd.clone();
@@ -10817,18 +11207,17 @@ impl App {
                 "workspace closed while DIFF was refreshing",
             );
         }
-        let ids: Vec<PaneId> = self.workspaces[index]
-            .tabs
-            .iter()
-            .flat_map(|t| t.layout.leaves())
-            .collect();
+        let resume_scrub = ids.iter().any(|id| self.pane_holds_resume_hint(*id));
         for id in ids {
-            self.drop_leaf_runtime(id);
-            self.release_leaf_ownership(id);
+            self.drop_leaf_runtime(*id);
+            self.release_leaf_ownership(*id);
         }
         self.clear_workspace_transients(&closed_workspace_id);
         self.workspaces.remove(index);
         self.session_dirty = true;
+        if resume_scrub {
+            self.persist_session_now = true;
+        }
         if suppress_reopen {
             self.remember_closed_workspace_path(closed_root);
         }
@@ -10872,28 +11261,62 @@ impl App {
 
     /// Close a tab and all its panes (the "X" button / prefix+X).
     fn close_tab(&mut self, index: usize) {
-        let workspace_index = self.active_ws;
-        let ids: Vec<PaneId> = {
-            let ws = &self.workspaces[self.active_ws];
-            if index >= ws.tabs.len() {
-                return;
-            }
-            ws.tabs[index].layout.leaves()
+        let ws = &self.workspaces[self.active_ws];
+        let Some(tab) = ws.tabs.get(index) else {
+            return;
         };
-        for id in ids {
-            self.drop_leaf_runtime(id);
-            self.release_leaf_ownership(id);
+        self.close_or_save(
+            tab.layout.leaves(),
+            CloseAction::Tab(ws.id.clone(), tab.id.clone()),
+        );
+    }
+
+    // A split or move can change the topology while the snapshot is being
+    // written. Never remove a new leaf or lose a moved original one.
+    fn close_original_panes(&mut self, ids: &[PaneId]) {
+        for &id in ids {
+            if self.pane_location(id).is_some() {
+                self.commit_close_pane(id);
+            }
         }
-        let ws = &mut self.workspaces[self.active_ws];
+    }
+
+    fn commit_close_tab(&mut self, workspace_id: &str, tab_id: &str, ids: &[PaneId]) {
+        let Some(workspace_index) = self.workspaces.iter().position(|ws| ws.id == workspace_id)
+        else {
+            return self.close_original_panes(ids);
+        };
+        let Some(index) = self.workspaces[workspace_index]
+            .tabs
+            .iter()
+            .position(|tab| tab.id == tab_id)
+        else {
+            return self.close_original_panes(ids);
+        };
+        if !same_leaves(
+            ids,
+            &self.workspaces[workspace_index].tabs[index].layout.leaves(),
+        ) {
+            return self.close_original_panes(ids);
+        }
+        let resume_scrub = ids.iter().any(|id| self.pane_holds_resume_hint(*id));
+        for id in ids {
+            self.drop_leaf_runtime(*id);
+            self.release_leaf_ownership(*id);
+        }
+        let ws = &mut self.workspaces[workspace_index];
         ws.tabs.remove(index);
         if ws.tabs.is_empty() {
-            self.close_active_ws();
+            self.commit_close_workspace(&self.workspaces[workspace_index].id.clone(), true, &[]);
         } else if ws.active_tab >= ws.tabs.len() {
             ws.active_tab = ws.tabs.len() - 1;
         } else if ws.active_tab > index {
             ws.active_tab -= 1;
         }
         self.session_dirty = true;
+        if resume_scrub {
+            self.persist_session_now = true;
+        }
         self.emit_event(
             "tab.closed",
             serde_json::json!({"tab": (index + 1).to_string()}),
@@ -10906,6 +11329,11 @@ impl App {
             ],
         );
     }
+}
+
+fn same_leaves(original: &[PaneId], live: &[PaneId]) -> bool {
+    let original: HashSet<_> = original.iter().collect();
+    original.len() == live.len() && live.iter().all(|id| original.contains(id))
 }
 
 /// Reject a checkout that replaced the directory shown when deletion was armed.
@@ -13227,6 +13655,106 @@ mod tests {
     }
 
     #[test]
+    fn a_new_agent_does_not_inherit_the_status_of_an_exited_program() {
+        use crate::terminal::appearance::PaneAppearance;
+        use crate::terminal::vt::{create_engine, VtEngineKind};
+        let _env = crate::persist::test_env("osc7501-inherited-status");
+        let Some(clock) = crate::platform::process_clock() else {
+            return;
+        };
+        let minute = Duration::from_secs(60);
+        // When the oldest process below the shell started, and whether the
+        // report made in between survives.
+        for (started, bound, kept) in [
+            (Some(Some(clock + minute)), false, false),
+            (Some(Some(clock + minute)), true, false),
+            // A program may report right after it starts.
+            (Some(Some(clock)), false, true),
+            (Some(Some(clock.saturating_sub(minute))), false, true),
+            (Some(None), false, true),
+            (None, false, true),
+        ] {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut app = App::new(80, 24, tx).unwrap();
+            let pane = app.layout().focus;
+            let root = app.panes[&pane]
+                .child_pid
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let engine = create_engine(
+                VtEngineKind::Alacritty,
+                80,
+                24,
+                tx,
+                1024 * 1024,
+                PaneAppearance::default(),
+            );
+            app.panes
+                .get_mut(&pane)
+                .unwrap()
+                .replace_engine_for_test(engine.clone());
+            engine
+                .lock()
+                .unwrap()
+                .advance(b"\x1b]7501;state=blocked\x07");
+            app.handle_event(AppEvent::PtyData(pane));
+            if bound {
+                // A session hook can name the agent before the next scan.
+                app.status.get_mut(&pane).unwrap().program_status_agent = Some("claude".into());
+            }
+            app.proc_scan_requested = false;
+            app.proc_child_started = started.map(|at| (root, at)).into_iter().collect();
+            let running = vec!["zsh".to_string(), "claude".to_string()];
+            app.apply_proc_scan(Some(HashMap::from([(root, running.clone())])));
+            let current = |app: &App| {
+                app.status[&pane]
+                    .program_status
+                    .as_ref()
+                    .is_some_and(|store| store.has_current_reports())
+            };
+            assert_eq!(current(&app), kept, "{started:?} bound={bound}");
+            assert_eq!(
+                app.proc_scan_requested,
+                started.is_none(),
+                "only a scan without start times is repeated"
+            );
+            if kept {
+                continue;
+            }
+            // The agent's own report still counts.
+            engine
+                .lock()
+                .unwrap()
+                .advance(b"\x1b]7501;state=working\x07");
+            app.handle_event(AppEvent::PtyData(pane));
+            app.proc_child_started = HashMap::from([(root, Some(clock.saturating_sub(minute)))]);
+            app.apply_proc_scan(Some(HashMap::from([(root, running)])));
+            assert!(current(&app));
+        }
+    }
+
+    #[test]
+    fn a_blocked_program_in_another_workspace_is_listed_for_the_keyboard() {
+        let _env = crate::persist::test_env("agents-elsewhere-program");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let reporter = app.layout().focus;
+        let mut store = crate::terminal::program_status::ProgramStatusStore::default();
+        store.apply(
+            crate::terminal::program_status::parse_report(b"state=blocked:app=terraform").unwrap(),
+        );
+        let status = app.status.get_mut(&reporter).unwrap();
+        status.program_status = Some(store);
+        status.state = State::Blocked;
+        assert!(app.is_status_reporter_pane(reporter));
+        assert!(app.create_workspace_at(std::env::temp_dir()));
+        app.agents_this_workspace = true;
+        assert!(app
+            .agent_dock_targets()
+            .contains(&AgentDockTarget::Elsewhere(reporter)));
+    }
+
+    #[test]
     fn osc7501_metadata_only_hint_updates_request_presentation() {
         use crate::terminal::appearance::PaneAppearance;
         use crate::terminal::vt::{create_engine, VtEngineKind};
@@ -14275,7 +14803,7 @@ mod tests {
     /// Build a repo with one commit and a **sibling-path** worktree — the layout
     /// the old "Open Worktree" folder picker (which only browsed
     /// `~/.luvus/worktrees/`) never showed. Returns `(base, repo, worktree)`.
-    fn repo_with_sibling_worktree(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+    pub(super) fn repo_with_sibling_worktree(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
         let base = std::env::temp_dir().join(format!("luvus-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let repo = base.join("repo");
@@ -16553,7 +17081,11 @@ fi
         // dirty persistence. A detach may now leave this pane alive as a shell;
         // a later server restart must not relaunch the exited agent.
         app.session_dirty = false;
-        assert!(!app.handle_event(AppEvent::ProcScanned(scan(&[&shell]))));
+        assert!(
+            !app.handle_event(AppEvent::ProcScanned(crate::event::ProcScan::commands(
+                scan(&[&shell])
+            )))
+        );
         assert!(app.status.get(&id).unwrap().agent_session.is_some());
         assert!(
             app.proc_scan_requested,
@@ -16561,7 +17093,9 @@ fi
         );
         app.proc_scan_requested = false;
         assert!(
-            app.handle_event(AppEvent::ProcScanned(scan(&[&shell]))),
+            app.handle_event(AppEvent::ProcScanned(crate::event::ProcScan::commands(
+                scan(&[&shell])
+            ))),
             "the confirmed exit dirties the sidebar through the event path"
         );
         let st = app.status.get(&id).unwrap();

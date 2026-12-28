@@ -588,8 +588,17 @@ impl App {
         }
         // A scheduled run is headless. Its native session must not come back
         // as an interactive conversation when the server restarts.
-        if matches!(launch, Some(TaskAgentLaunch::Automation(_))) {
-            self.automation_worker_panes.insert(pane);
+        match launch {
+            Some(TaskAgentLaunch::Automation(_)) => {
+                self.forget_automation_worker(pane);
+                self.automation_worker_panes.insert(pane);
+            }
+            // A manual worker may reuse a pane an earlier scheduled run left.
+            Some(TaskAgentLaunch::Manual { .. }) => {
+                self.reuse_automation_worker(pane);
+            }
+            // Nothing was started, so the pane still shows that run.
+            None => {}
         }
         self.orch.save();
         self.emit_event(
@@ -6727,6 +6736,80 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_does_not_save_or_restore_a_program_resume_hint() {
+        let _env = crate::persist::test_env("worker-program-resume");
+        let mut config = crate::config::Config::default();
+        config.session.program_resume = true;
+        crate::config::save(&config);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let interactive = app.layout().focus;
+        let worker = start_scheduled_worker(&mut app, "r1").pane;
+        let cwd = app.panes[&interactive].cwd.clone();
+        let Some(user) = crate::terminal::program_resume::current_user_marker() else {
+            // Root cannot prove the ordinary-user control that this hint would launch.
+            return;
+        };
+        let program = std::env::current_exe().unwrap().display().to_string();
+        let record = crate::terminal::program_resume::PrivateResume {
+            argv: vec![program, "secret arg".into()],
+            reported_cwd: Some(cwd.clone()),
+            owner_cwd: Some(cwd),
+            owner: 4,
+            start: "start".into(),
+            user,
+            reported_at: 10,
+            direct: true,
+            depth: 0,
+        };
+        for id in [interactive, worker] {
+            app.panes[&id]
+                .resume()
+                .lock()
+                .unwrap()
+                .install_private(record.clone());
+        }
+        let mut snap = crate::persist::snapshot(&app);
+        let hint = |snap: &crate::persist::SessionSnapshot, pane: PaneId| {
+            snap.workspaces
+                .iter()
+                .flat_map(|workspace| &workspace.tabs)
+                .flat_map(|tab| &tab.panes)
+                .find(|(raw, _)| *raw == pane.0)
+                .and_then(|(_, saved)| saved.program_resume.clone())
+        };
+        assert!(hint(&snap, interactive).is_some());
+        assert!(hint(&snap, worker).is_none());
+        for pane in snap
+            .workspaces
+            .iter_mut()
+            .flat_map(|workspace| &mut workspace.tabs)
+            .flat_map(|tab| &mut tab.panes)
+            .map(|(_, pane)| pane)
+        {
+            if pane.automation_worker {
+                pane.program_resume = Some(record.clone());
+            }
+        }
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let restored = App::from_snapshot(snap, tx).expect("worker layout restores");
+        let restored_worker = *restored
+            .automation_worker_panes
+            .iter()
+            .next()
+            .expect("worker mark restored");
+        assert!(
+            restored.panes[&restored_worker]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .is_none(),
+            "a scheduled worker must not resume an OSC 7577 hint"
+        );
+    }
+
+    #[test]
     fn a_restored_worker_keeps_its_mark_across_restarts() {
         let _env = crate::persist::test_env("worker-mark-restored");
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -6810,5 +6893,142 @@ mod tests {
             Some(("codex".into(), "interactive-run".into()))
         );
         assert_eq!(saved_session(&snap, worker), None);
+    }
+
+    #[test]
+    fn an_agent_in_a_reused_worker_pane_never_saves_the_scheduled_conversation() {
+        let _env = crate::persist::test_env("worker-reused-session");
+        // The user's agent reports its session after the next scan, before it,
+        // or while a slow scan that saw only the shell is still on its way.
+        for (reports_first, slow_scan) in [(false, false), (true, false), (true, true)] {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut app = App::new(80, 24, tx).unwrap();
+            let worker = start_scheduled_worker(&mut app, "r1").pane;
+            let cwd = app.panes[&worker].cwd.clone();
+            let _codex = FakeCodexHome::new("reused", &cwd, &["worker-run"]);
+            let root = app.panes[&worker]
+                .child_pid
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let scan = |app: &mut App, commands: &[&str]| {
+                let commands = commands.iter().map(|command| command.to_string()).collect();
+                app.apply_proc_scan(Some(std::collections::HashMap::from([(root, commands)])));
+            };
+            scan(&mut app, &["zsh", "codex"]);
+            report_session(&mut app, worker, "codex", "worker-run");
+            for task in &mut app.orch.tasks {
+                task.status = crate::orch::TaskStatus::Done;
+            }
+            // One scan sees the shell, the next already the user's agent.
+            app.note_automation_scan_start();
+            if !slow_scan {
+                scan(&mut app, &["zsh"]);
+            }
+            if reports_first {
+                report_session(&mut app, worker, "codex", "user-run");
+            }
+            if slow_scan {
+                scan(&mut app, &["zsh"]);
+            }
+            scan(&mut app, &["zsh", "codex"]);
+            assert!(!app.automation_worker_panes.contains(&worker));
+            if !reports_first {
+                // Neither the old report nor the run found on disk is its own.
+                let snap = crate::persist::snapshot(&app);
+                assert_eq!(saved_session(&snap, worker), None);
+                report_session(&mut app, worker, "codex", "user-run");
+            }
+            let snap = crate::persist::snapshot(&app);
+            assert_eq!(
+                saved_session(&snap, worker),
+                Some(("codex".into(), "user-run".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_that_reports_and_ends_during_one_scan_is_not_saved_for_the_next_agent() {
+        let _env = crate::persist::test_env("worker-report-in-scan");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let worker = start_scheduled_worker(&mut app, "r1").pane;
+        let root = app.panes[&worker]
+            .child_pid
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let scan = |app: &mut App, commands: &[&str]| {
+            let commands = commands.iter().map(|command| command.to_string()).collect();
+            app.apply_proc_scan(Some(std::collections::HashMap::from([(root, commands)])));
+        };
+        scan(&mut app, &["zsh", "codex"]);
+        // The next scan starts before the run names its session, and sees only
+        // the shell because the run ends in the meantime.
+        app.note_automation_scan_start();
+        report_session(&mut app, worker, "codex", "worker-run");
+        for task in &mut app.orch.tasks {
+            task.status = crate::orch::TaskStatus::Done;
+        }
+        scan(&mut app, &["zsh"]);
+        // The user starts the same agent there.
+        scan(&mut app, &["zsh", "codex"]);
+        assert!(!app.automation_worker_panes.contains(&worker));
+        let snap = crate::persist::snapshot(&app);
+        assert_eq!(saved_session(&snap, worker), None);
+
+        report_session(&mut app, worker, "codex", "user-run");
+        let snap = crate::persist::snapshot(&app);
+        assert_eq!(
+            saved_session(&snap, worker),
+            Some(("codex".into(), "user-run".into()))
+        );
+    }
+
+    #[test]
+    fn a_shell_only_restart_keeps_the_worker_mark() {
+        let _env = crate::persist::test_env("worker-shell-only-restart");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let started = start_scheduled_worker(&mut app, "r1");
+        report_session(&mut app, started.pane, "codex", "worker-run");
+        let task = app.orch.tasks.last().unwrap().id.clone();
+        app.release_task_to_queue(&task).unwrap();
+        let again = app
+            .task_start_impl_with_submit(
+                &task,
+                None,
+                None,
+                TaskWorkerMode::Workspace,
+                Some(started.workspace_id.clone()),
+                None,
+                |_pane, _line| panic!("a shell-only start submits nothing"),
+            )
+            .unwrap();
+        assert_eq!(again.pane, started.pane);
+        assert!(app.automation_worker_panes.contains(&started.pane));
+        let snap = crate::persist::snapshot(&app);
+        assert_eq!(saved_session(&snap, started.pane), None);
+    }
+
+    #[test]
+    fn an_agent_started_after_the_scheduled_run_ends_the_worker_mark() {
+        let _env = crate::persist::test_env("worker-mark-ends");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let worker = start_scheduled_worker(&mut app, "r1").pane;
+        let shell = vec!["zsh".to_string()];
+        let agent = vec!["zsh".to_string(), "codex".to_string()];
+
+        // While the run owns the pane, its agent coming and going changes nothing.
+        for commands in [&agent, &shell, &agent] {
+            assert!(!app.note_automation_worker_processes(worker, commands));
+        }
+        for task in &mut app.orch.tasks {
+            task.status = crate::orch::TaskStatus::Done;
+        }
+        // The scheduled agent may still be open after its run.
+        assert!(!app.note_automation_worker_processes(worker, &agent));
+        assert!(!app.note_automation_worker_processes(worker, &shell));
+        assert!(app.automation_worker_panes.contains(&worker));
+        // The next agent was started by the user, so it can be resumed.
+        assert!(app.note_automation_worker_processes(worker, &agent));
+        assert!(!app.automation_worker_panes.contains(&worker));
     }
 }

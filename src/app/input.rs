@@ -4006,7 +4006,11 @@ impl App {
                     search.push(ch);
                 }
             }
-            _ => {}
+            // Query editing owns every other key so typing never reaches the
+            // child. Once committed, unrecognised keys fall back to the owning
+            // scroll or copy mode keymap for navigation.
+            _ if editing => {}
+            _ => return false,
         }
         true
     }
@@ -4015,8 +4019,8 @@ impl App {
         let Some(id) = self.scroll_pane else {
             return false;
         };
-        if self.pane_search.is_some() {
-            return self.handle_pane_search_key(key);
+        if self.handle_pane_search_key(key) {
+            return true;
         }
         let page = self.focused_page();
         if key.code == KeyCode::Char('/') {
@@ -4067,7 +4071,10 @@ impl App {
             exit = true; // the pane vanished
         }
         if exit {
-            self.cancel_pane_search();
+            // Leaving scroll mode discards any committed search without
+            // restoring the pre-search viewport over the requested jump.
+            self.pane_search = None;
+            self.search_flash = None;
             self.scroll_pane = None;
         }
         if forward {
@@ -4165,8 +4172,8 @@ impl App {
     /// `Ctrl+D`/`Ctrl+U` move by half a page. Anything unrecognised is swallowed
     /// rather than forwarded, so a stray key can never reach the selected program.
     fn handle_copy_mode_key(&mut self, key: KeyEvent) -> bool {
-        if self.pane_search.is_some() {
-            return self.handle_pane_search_key(key);
+        if self.handle_pane_search_key(key) {
+            return true;
         }
         let Some(mut copy) = self.copy_mode else {
             return false;

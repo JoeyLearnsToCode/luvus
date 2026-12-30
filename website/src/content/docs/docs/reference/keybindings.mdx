@@ -182,7 +182,9 @@ click.
 `Shift+↑` enters [scroll mode](/docs/guides/scrollback/). While it is active,
 plain `/` opens a case-insensitive retained-output search for the bound PTY;
 `Enter` commits, `n` / `N` wrap through matches, and `Esc` cancels back to the
-pre-search viewport. The built-in sidebar
+pre-search viewport. After `Enter` commits, scroll keys (`j`/`k`, `f`/`b`, `g`/`G`,
+arrows, `PageUp`/`PageDown`, `Home`/`End`) and COPY motions stay usable while
+search remains active. The built-in sidebar
 lists have matching focus commands: `Ctrl+Space w` for WORKSPACES,
 `Ctrl+Space a` for AGENTS, `Ctrl+Space e` for FILES, and `Ctrl+Space i` for
 DIFF. The Sessions selector at `Ctrl+Space t` follows the same keyboard model.
